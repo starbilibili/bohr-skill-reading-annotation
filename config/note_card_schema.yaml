@@ -1,0 +1,10 @@
+version: "1.0"
+types: ["question","method","finding","reusable_point","open_doubt"]
+required: ["id","type","claim","annotation_id","source","sha256","anchor","evidence","basis","status"]
+cues:
+  open_doubt: "待验|存疑|疑点|可能有误|uncertain|verify|limitation|caveat"
+  question: "[?？]|问题|如何|为何|question"
+  method: "方法|算法|采用|实验设计|method|algorithm|protocol|procedure"
+  finding: "结论|发现|结果|显示|表明|result|found|finding|conclude"
+fallback: reusable_point
+grounding: "contiguous verbatim span in one identified annotation"

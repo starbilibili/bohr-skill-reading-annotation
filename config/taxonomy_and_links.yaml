@@ -1,0 +1,57 @@
+version: "1.0"
+link_types: ["supported_by","belongs_to","version_of","duplicate_of","related"]
+max_weak_degree: 6
+generic: ["研究","结果","实验","方法","数据","模型","分析","系统","理论","结论","评估","research","study","results","method","data","model","analysis","system","theory","evaluation"]
+terms:
+  随机对照试验: {"aliases": ["randomized controlled trial", "RCT"], "broader_terms": ["研究设计", "study design"]}
+  病例对照: {"aliases": ["case control"], "broader_terms": ["研究设计", "study design"]}
+  队列研究: {"aliases": ["cohort study"], "broader_terms": ["研究设计", "study design"]}
+  双盲: {"aliases": ["double blind"], "broader_terms": ["研究设计", "study design"]}
+  系统综述: {"aliases": ["systematic review"], "broader_terms": ["研究设计", "study design"]}
+  荟萃分析: {"aliases": ["meta-analysis"], "broader_terms": ["研究设计", "study design"]}
+  因果推断: {"aliases": ["causal inference"], "broader_terms": ["研究设计", "study design"]}
+  消融实验: {"aliases": ["ablation study"], "broader_terms": ["研究设计", "study design"]}
+  对照组: {"aliases": ["control group"], "broader_terms": ["研究设计", "study design"]}
+  抽样偏差: {"aliases": ["sampling bias"], "broader_terms": ["研究设计", "study design"]}
+  置信区间: {"aliases": ["confidence interval"], "broader_terms": ["统计推断", "statistical inference"]}
+  显著性检验: {"aliases": ["significance test"], "broader_terms": ["统计推断", "statistical inference"]}
+  贝叶斯推断: {"aliases": ["Bayesian inference"], "broader_terms": ["统计推断", "statistical inference"]}
+  线性回归: {"aliases": ["linear regression"], "broader_terms": ["统计推断", "statistical inference"]}
+  逻辑回归: {"aliases": ["logistic regression"], "broader_terms": ["统计推断", "statistical inference"]}
+  方差分析: {"aliases": ["analysis of variance", "ANOVA"], "broader_terms": ["统计推断", "statistical inference"]}
+  标准差: {"aliases": ["standard deviation"], "broader_terms": ["统计推断", "statistical inference"]}
+  效应量: {"aliases": ["effect size"], "broader_terms": ["统计推断", "statistical inference"]}
+  生存分析: {"aliases": ["survival analysis"], "broader_terms": ["统计推断", "statistical inference"]}
+  蒙特卡洛: {"aliases": ["Monte Carlo"], "broader_terms": ["统计推断", "statistical inference"]}
+  深度学习: {"aliases": ["deep learning"], "broader_terms": ["机器学习", "machine learning"]}
+  神经网络: {"aliases": ["neural network"], "broader_terms": ["机器学习", "machine learning"]}
+  强化学习: {"aliases": ["reinforcement learning"], "broader_terms": ["机器学习", "machine learning"]}
+  自监督学习: {"aliases": ["self-supervised learning"], "broader_terms": ["机器学习", "machine learning"]}
+  注意力机制: {"aliases": ["attention mechanism"], "broader_terms": ["机器学习", "machine learning"]}
+  大语言模型: {"aliases": ["large language model", "LLM"], "broader_terms": ["机器学习", "machine learning"]}
+  支持向量机: {"aliases": ["support vector machine", "SVM"], "broader_terms": ["机器学习", "machine learning"]}
+  随机森林: {"aliases": ["random forest"], "broader_terms": ["机器学习", "machine learning"]}
+  梯度下降: {"aliases": ["gradient descent"], "broader_terms": ["机器学习", "machine learning"]}
+  过拟合: {"aliases": ["overfitting"], "broader_terms": ["机器学习", "machine learning"]}
+  交叉验证: {"aliases": ["cross-validation", "cross validation"], "broader_terms": ["机器学习", "machine learning"]}
+  迁移学习: {"aliases": ["transfer learning"], "broader_terms": ["机器学习", "machine learning"]}
+  知识图谱: {"aliases": ["knowledge graph"], "broader_terms": ["信息检索", "information retrieval"]}
+  向量检索: {"aliases": ["vector search"], "broader_terms": ["信息检索", "information retrieval"]}
+  召回率: {"aliases": ["recall"], "broader_terms": ["信息检索", "information retrieval"]}
+  精确率: {"aliases": ["precision"], "broader_terms": ["信息检索", "information retrieval"]}
+  光学字符识别: {"aliases": ["optical character recognition", "OCR"], "broader_terms": ["信息检索", "information retrieval"]}
+  自然语言处理: {"aliases": ["natural language processing", "NLP"], "broader_terms": ["信息检索", "information retrieval"]}
+  语义相似度: {"aliases": ["semantic similarity"], "broader_terms": ["信息检索", "information retrieval"]}
+  实体识别: {"aliases": ["named entity recognition", "NER"], "broader_terms": ["信息检索", "information retrieval"]}
+  检索增强生成: {"aliases": ["retrieval augmented generation", "RAG"], "broader_terms": ["信息检索", "information retrieval"]}
+  文献计量: {"aliases": ["bibliometrics"], "broader_terms": ["信息检索", "information retrieval"]}
+  可重复性: {"aliases": ["reproducibility"], "broader_terms": ["科研实践", "research practice"]}
+  版本控制: {"aliases": ["version control"], "broader_terms": ["科研实践", "research practice"]}
+  开放科学: {"aliases": ["open science"], "broader_terms": ["科研实践", "research practice"]}
+  数据共享: {"aliases": ["data sharing"], "broader_terms": ["科研实践", "research practice"]}
+  同行评议: {"aliases": ["peer review"], "broader_terms": ["科研实践", "research practice"]}
+  预注册: {"aliases": ["preregistration"], "broader_terms": ["科研实践", "research practice"]}
+  敏感性分析: {"aliases": ["sensitivity analysis"], "broader_terms": ["科研实践", "research practice"]}
+  数据溯源: {"aliases": ["data provenance"], "broader_terms": ["科研实践", "research practice"]}
+  质量控制: {"aliases": ["quality control"], "broader_terms": ["科研实践", "research practice"]}
+  研究伦理: {"aliases": ["research ethics"], "broader_terms": ["科研实践", "research practice"]}

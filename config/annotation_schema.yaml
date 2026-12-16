@@ -1,0 +1,10 @@
+version: "1.0"
+types: ["highlight","underline","text","freetext","strikeout","squiggly","ink","stamp","square","circle","caret","popup","link","comment","quote","note","handwriting","other"]
+required: ["id","source","sha256","type","quote","comment","anchor","confidence","tags","color","color_meaning"]
+anchor_fields: ["page","rect","quad_points","line","paragraph","selector","citekey","offset","context","native_id"]
+color_meanings: {}
+confidence:
+  high: "Explicit source span or exact range"
+  medium: "Geometric intersection, verify before citing"
+  low: "Missing text, ambiguous geometry or OCR"
+ocr_min: 0.9
