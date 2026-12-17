@@ -248,6 +248,7 @@ if __name__=='__main__':
     p.add_argument('--summary',action='store_true')
     p.add_argument('--max-chars',type=int,default=3500)
     p.add_argument('--offset',type=int,default=0)
+    p.add_argument('--case-offset',type=int,default=None)
     p.add_argument('--limit',type=int,default=25)
     p.add_argument('--entry')
     args = p.parse_args()
@@ -256,13 +257,56 @@ if __name__=='__main__':
         if args.inspect_input:
             info = inspect_control_inputs(root,args.case)
             preview = info.pop('task_preview','')
-            take = min(1200,max(200,args.max_chars-500)) if args.max_chars else len(preview)
-            chunk = preview[args.offset:args.offset+take]
-            info['task_excerpt'] = chunk
-            info['task_total_chars'] = len(preview)
-            if args.offset+len(chunk)<len(preview):
-                info['next_offset'] = args.offset+len(chunk)
-            print(bounded_json(info,args.max_chars,trim_list_keys=('blocking_issues','advisory_issues')))
+            budget = args.max_chars
+            if args.case_offset is not None:
+                raw_case = dump(info.get('case') or {})
+                coff = max(0,args.case_offset)
+                base_c = dict(case_json_status=info['case_json_status'],case_offset=coff,
+                              case_total_chars=len(raw_case))
+                head_len = len(dump({**base_c,'case_chunk':'','next_case_offset':len(raw_case)}))
+                take_c = max(40,budget-head_len-40) if budget>0 else len(raw_case)
+                cchunk = raw_case[coff:coff+take_c]
+                while budget>0 and len(cchunk)>1:
+                    cand = {**base_c,'case_chunk':cchunk}
+                    if coff+len(cchunk)<len(raw_case):
+                        cand['next_case_offset'] = coff+len(cchunk)
+                    if len(dump(cand))<=budget:
+                        break
+                    cchunk = cchunk[:max(1,(len(cchunk)*3)//4)]
+                out_c = {**base_c,'case_chunk':cchunk}
+                if coff+len(cchunk)<len(raw_case):
+                    out_c['next_case_offset'] = coff+len(cchunk)
+                print(bounded_json(out_c,budget))
+                sys.exit(2 if info['blocking_issues'] else 0)
+            case_obj = info.get('case') or {}
+            compact_case = len(dump({'case':case_obj})) <= (max(400,budget//2) if budget>0 else 10**9)
+            base_i = {k:v for k,v in info.items() if k!='case'}
+            if compact_case:
+                base_i['case'] = case_obj
+            else:
+                base_i['case_summary'] = dict(
+                    case_id=case_obj.get('case_id'),keys=sorted(case_obj.keys()),
+                    questions_count=len(case_obj.get('questions') or []),
+                    questions_sample=(case_obj.get('questions') or [])[:5],
+                    has_output_contract=any(k in case_obj for k in (
+                        'output_contract','contract','output_schema','result_schema','json_schema','schema')),
+                    note='case.json exceeds single-turn budget; pass --case-offset 0 to page raw JSON')
+            off = max(0,args.offset)
+            base_i['task_offset'] = off
+            base_i['task_total_chars'] = len(preview)
+            avail = budget - len(dump({**base_i,'task_excerpt':'','next_offset':len(preview)})) - 20 if budget>0 else len(preview)
+            chunk = preview[off:off+min(1200,max(60,avail))]
+            while budget>0 and len(chunk)>1:
+                cand = {**base_i,'task_excerpt':chunk}
+                if off+len(chunk)<len(preview):
+                    cand['next_offset'] = off+len(chunk)
+                if len(dump(cand))<=budget:
+                    break
+                chunk = chunk[:max(1,(len(chunk)*3)//4)]
+            out_i = {**base_i,'task_excerpt':chunk}
+            if off+len(chunk)<len(preview):
+                out_i['next_offset'] = off+len(chunk)
+            print(bounded_json(out_i,budget,trim_list_keys=('blocking_issues','advisory_issues')))
             sys.exit(2 if info['blocking_issues'] else 0)
         if args.bootstrap:
             state = bootstrap(root,args.work,args.output,args.case,args.exclude,args.stdlib_only)
@@ -273,6 +317,7 @@ if __name__=='__main__':
         if args.input is None and args.summary:
             state = load(args.work/'scan.json')
             rows = state['files']+state['directories']
+            off = max(0,args.offset)
             if args.entry:
                 row = next((r for r in rows if r['path']==args.entry),None)
                 if row is None:
@@ -280,36 +325,67 @@ if __name__=='__main__':
                     sys.exit(2)
                 anns = row.get('annotations',[])
                 lim = max(1,args.limit)
-                ann_slice = anns[args.offset:args.offset+lim]
-                detail = {k:row.get(k) for k in ('path','role','status','sha256','mode','readable','writable','issues','metadata')}
-                detail['annotations_total'] = len(anns)
-                detail['annotations_offset'] = args.offset
-                detail['annotations'] = [dict(id=a['id'],type=a['type'],confidence=a['confidence'],
-                                              anchor=a['anchor'],quote=a['quote'][:120],comment=a['comment'][:120])
-                                         for a in ann_slice]
-                if args.offset+len(ann_slice)<len(anns):
-                    detail['next_offset'] = args.offset+len(ann_slice)
-                print(bounded_json(detail,args.max_chars,trim_list_keys=('annotations','issues')))
+                base_e = {k:row.get(k) for k in ('path','role','status','sha256','mode','readable','writable','issues','metadata')}
+                base_e['annotations_total'] = len(anns)
+                base_e['annotations_offset'] = off
+                kept_anns = []
+                for a in anns[off:off+lim]:
+                    item = dict(id=a['id'],type=a['type'],confidence=a['confidence'],
+                                anchor=a['anchor'],quote=a['quote'][:120],comment=a['comment'][:120])
+                    cand = {**base_e,'annotations':kept_anns+[item]}
+                    if off+len(kept_anns)+1<len(anns):
+                        cand['next_offset'] = off+len(kept_anns)+1
+                    if args.max_chars>0 and kept_anns and len(dump(cand))>args.max_chars:
+                        break
+                    if args.max_chars>0 and not kept_anns and len(dump(cand))>args.max_chars:
+                        item['anchor'] = {k:v for k,v in (item['anchor'] or {}).items()
+                                          if k in ('page','line','paragraph','record','offset','selector','citekey','native_id')}
+                    kept_anns.append(item)
+                out_e = {**base_e,'annotations':kept_anns}
+                if off+len(kept_anns)<len(anns):
+                    out_e['next_offset'] = off+len(kept_anns)
+                print(bounded_json(out_e,args.max_chars,trim_list_keys=('annotations','issues')))
                 sys.exit(0)
-            page = [dict(path=r['path'],status=r['status'],role=r.get('role'),
-                         sha256=(r.get('sha256') or '')[:12],annotations=len(r.get('annotations',[])),
-                         issues=r.get('issues',[])[:3])
-                    for r in rows[args.offset:args.offset+max(1,args.limit)]]
-            payload = dict(run_id=state['run_id'],total=len(rows),offset=args.offset,files=page,
-                           errors=state['errors'][:5],truncated=args.offset+len(page)<len(rows))
-            print(bounded_json(payload,args.max_chars,trim_list_keys=('files','errors')))
+            lim = max(1,args.limit)
+            kept_rows = []
+            def sum_payload(slice_rows):
+                p_ = dict(run_id=state['run_id'],total=len(rows),offset=off,files=slice_rows,
+                          errors=state['errors'][:5],truncated=off+len(slice_rows)<len(rows))
+                if off+len(slice_rows)<len(rows):
+                    p_['next_offset'] = off+len(slice_rows)
+                return p_
+            for r in rows[off:off+lim]:
+                row_sum = dict(path=r['path'],status=r['status'],role=r.get('role'),
+                               sha256=(r.get('sha256') or '')[:12],annotations=len(r.get('annotations',[])),
+                               issues=r.get('issues',[])[:3])
+                if args.max_chars>0 and kept_rows and len(dump(sum_payload(kept_rows+[row_sum])))>args.max_chars:
+                    break
+                kept_rows.append(row_sum)
+            print(bounded_json(sum_payload(kept_rows),args.max_chars,trim_list_keys=('files','errors')))
             sys.exit(0)
         state = scan(root,args.work,args.exclude,args.stdlib_only,case_path=args.case)
         if args.emit_skeleton:
             emit_skeletons(args.work,state,state.get('case') or {})
         rows = state['files']+state['directories']
         if args.summary:
-            payload = dict(run_id=state['run_id'],files=len(state['files']),directories=len(state['directories']),
-                           status_counts=dict(collections.Counter(r['status'] for r in rows)),
-                           errors=state['errors'][:5],
-                           page=[dict(path=r['path'],status=r['status'])
-                                 for r in rows[args.offset:args.offset+max(1,args.limit)]])
-            print(bounded_json(payload,args.max_chars,trim_list_keys=('page','errors')))
+            off = max(0,args.offset)
+            lim = max(1,args.limit)
+            kept_page = []
+            def scan_payload(slice_rows):
+                p_ = dict(run_id=state['run_id'],total=len(rows),offset=off,
+                          files=len(state['files']),directories=len(state['directories']),
+                          status_counts=dict(collections.Counter(r['status'] for r in rows)),
+                          errors=state['errors'][:5],page=slice_rows,
+                          truncated=off+len(slice_rows)<len(rows))
+                if off+len(slice_rows)<len(rows):
+                    p_['next_offset'] = off+len(slice_rows)
+                return p_
+            for r in rows[off:off+lim]:
+                row_p = dict(path=r['path'],status=r['status'])
+                if args.max_chars>0 and kept_page and len(dump(scan_payload(kept_page+[row_p])))>args.max_chars:
+                    break
+                kept_page.append(row_p)
+            print(bounded_json(scan_payload(kept_page),args.max_chars,trim_list_keys=('page','errors')))
         else:
             print(bounded_json(dict(collections.Counter(r['status'] for r in rows)),args.max_chars))
         sys.exit(0)

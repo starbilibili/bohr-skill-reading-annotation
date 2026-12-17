@@ -706,6 +706,14 @@ def main(mode,args):
             check(errors==['strict contract omits required case_id'],errors)
             check(problems('x',{'type':'string','minLength':None},'f')==[],'null minLength')
             check(problems(None,{'$ref':'#/$defs/note'},'f',contract)==[],'ref nullable')
+            wrapped_inner={'output_schema':{'$defs':{'label':{'type':'string','minLength':2}},
+                                            'properties':{'summary':{'$ref':'#/$defs/label'},'case_id':{'type':'string'},
+                                                          'status':{'enum':['ok','incomplete']}},
+                                            'required':['summary','case_id'],'additionalProperties':False}}
+            wr,we=project(wrapped_inner,dict(case_id='w',summary='ready',status='partial'),{},{})
+            check(set(wr)=={'summary','case_id','status'} and not we,(wr,we))
+            _,we2=project(wrapped_inner,dict(case_id='w',summary='x',status='partial'),{},{})
+            check(any('shorter than minLength' in e for e in we2),we2)
             check(problems('ok',{'allOf':[{'type':'string'},True]},'f')==[],'allOf merge')
             check(problems(1,False,'f')==['f forbidden by schema'],'bool subschema')
             check(problems({'a':1},{'additionalProperties':{'type':'string'}},'f')==['f.a expected string'],'addl subschema')
@@ -760,6 +768,57 @@ def main(mode,args):
             ok_json(run_cli('query_vault.py','--work',w,'--kind','duplicates','--max-chars',3500))
             ok_json(run_cli('query_vault.py','--work',w,'--kind','versions','--max-chars',3500))
             ok_json(run_cli('query_vault.py','--work',w,'--summary','--max-chars',3500))
+            raw_q=run_cli('query_vault.py','--work',w,'--max-chars',3500)
+            check(raw_q.returncode==0 and len(raw_q.stdout)<=3500,(raw_q.returncode,len(raw_q.stdout)))
+            json.loads(raw_q.stdout)
+            tie_out=bounded_json({'a':'X'*2500,'b':'Y'*2500},1000)
+            check(len(tie_out)<=1000 and {'a','b'}<=set(json.loads(tie_out)),tie_out)
+            big_in = base/'big_inspect'
+            big_case={'case_id':'huge','questions':['Q%d'%i for i in range(60)],
+                      'output_contract':{'properties':{'p%d'%i:{'type':'string','description':'D'*120} for i in range(30)}}}
+            write(big_in/'case.json',big_case)
+            task_tail='END_TASK_SENTINEL_XYZ'
+            write(big_in/'task.md',('line of instructions '+('K'*60)+'\n')*45+task_tail+'\n')
+            gathered=[]
+            off=0
+            for _ in range(25):
+                ins=ok_json(run_cli('scan_and_extract.py','--inspect-input','--input',big_in,'--offset',off,'--max-chars',1200))
+                check('case_summary' in ins,ins)
+                gathered.append(ins['task_excerpt'])
+                if 'next_offset' not in ins:
+                    break
+                check(ins['next_offset']==off+len(ins['task_excerpt']) and ins['next_offset']>off,ins)
+                off=ins['next_offset']
+            else:
+                check(False,'inspect-input did not terminate')
+            check(task_tail in ''.join(gathered),'task.md tail missed across pagination')
+            c_part=ok_json(run_cli('scan_and_extract.py','--inspect-input','--input',big_in,'--case-offset',0,'--max-chars',1200))
+            check('case_chunk' in c_part and 'next_case_offset' in c_part,c_part)
+            many_src,mw=base/'manyanns',base/'manyw'
+            ann_lines='\n'.join('==Annotated evidence segment %02d with detail=='%i for i in range(35))
+            write(many_src/'case.json',{'case_id':'many'})
+            write(many_src/'dense.md',ann_lines)
+            ok_json(run_cli('scan_and_extract.py','--input',many_src,'--work',mw,'--summary','--max-chars',3500))
+            seen_anns,aoff=[],0
+            for _ in range(15):
+                det=ok_json(run_cli('scan_and_extract.py','--work',mw,'--summary','--entry','dense.md','--offset',aoff,'--max-chars',1400))
+                seen_anns.extend(a['id'] for a in det['annotations'])
+                if 'next_offset' not in det:
+                    break
+                check(det['next_offset']==aoff+len(det['annotations']) and det['next_offset']>aoff,det)
+                aoff=det['next_offset']
+            else:
+                check(False,'entry annotation pagination did not terminate')
+            check(len(seen_anns)==35 and len(set(seen_anns))==35,(len(seen_anns),len(set(seen_anns))))
+            sum_paths,soff=[],0
+            for _ in range(25):
+                sp=ok_json(run_cli('scan_and_extract.py','--work',w,'--summary','--offset',soff,'--limit',25,'--max-chars',900))
+                sum_paths.extend(f['path'] for f in sp['files'])
+                if 'next_offset' not in sp:
+                    break
+                check(sp['next_offset']==soff+len(sp['files']) and sp['next_offset']>soff,sp)
+                soff=sp['next_offset']
+            check(len(sum_paths)==sp['total'] and len(set(sum_paths))==sp['total'],(len(sum_paths),sp['total']))
             proc=run_cli('validate_and_pack.py','--work',w,'--output',o,'--summary','--max-chars',3500)
             check(proc.returncode in (1,2),proc.returncode)
             json.loads(proc.stdout)
@@ -798,6 +857,7 @@ def main(mode,args):
             meta={}
             identifiers('正文 10.1234/zh\n(5) 参考文献\n10.9999/late',meta)
             check(meta.get('doi')=='10.1234/zh',meta)
+            check(not has_placeholder('El estudio analiza todo el texto'),'Spanish todo safe')
 
         def v2_all():
             v2_bootstrap()

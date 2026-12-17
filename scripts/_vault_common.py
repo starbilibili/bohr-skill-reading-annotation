@@ -103,7 +103,7 @@ def bounded_json(obj, max_chars=3500, trim_list_keys=()):
         candidates = [(len(holder[key]), holder, key) for holder, key in strings(trimmed)]
         if not candidates:
             break
-        length, holder, key = max(candidates)
+        length, holder, key = max(candidates, key=lambda item: item[0])
         if length <= 8:
             break
         holder[key] = holder[key][:length // 2]

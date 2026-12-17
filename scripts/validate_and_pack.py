@@ -13,22 +13,41 @@ META.update(('nullable','enum','allOf','anyOf','oneOf','$comment','$id'))
 TYPES = dict(string=str,array=list,object=dict,integer=int,number=(int,float),boolean=bool,null=type(None))
 
 
+def unwrap_contract(contract):
+    if isinstance(contract,list):
+        return {'required':contract}
+    if not isinstance(contract,dict):
+        return {}
+    contract = dict(contract)
+    for _ in range(4):
+        progressed = False
+        for key in WRAPPERS:
+            inner = contract.get(key)
+            if isinstance(inner,dict) and inner.keys() & {'properties','required','required_fields','fields','type','$ref','allOf','anyOf','oneOf'}:
+                outer_defs = {k:dict(contract.get(k) or {}) for k in ('$defs','definitions') if isinstance(contract.get(k),dict)}
+                inner_defs = {k:dict(inner.get(k) or {}) for k in ('$defs','definitions') if isinstance(inner.get(k),dict)}
+                contract = {**contract,**inner}
+                contract.pop(key,None)
+                for k in set(outer_defs)|set(inner_defs):
+                    merged = dict(outer_defs.get(k) or {})
+                    merged.update(inner_defs.get(k) or {})
+                    contract[k] = merged
+                progressed = True
+        if '$ref' in contract or 'allOf' in contract:
+            resolved = resolve_schema(contract, contract)
+            if isinstance(resolved,dict) and resolved is not contract:
+                contract = resolved
+                progressed = True
+        if not progressed:
+            break
+    return contract
+
+
 def fields(contract):
     props,required,optional = {},[],[]
-    if isinstance(contract,list):
-        contract = {'required':contract}
-    if not isinstance(contract,dict):
+    contract = unwrap_contract(contract)
+    if not contract:
         return {},[],False
-    for key in WRAPPERS:
-        inner = contract.get(key)
-        if isinstance(inner,dict) and inner.keys() & {'properties','required','required_fields','fields','type'}:
-            outer_defs = {k:dict(contract.get(k) or {}) for k in ('$defs','definitions') if isinstance(contract.get(k),dict)}
-            contract = {**contract,**inner}
-            contract.pop(key,None)
-            for k,defs in outer_defs.items():
-                merged = dict(defs)
-                merged.update(contract.get(k) or {})
-                contract[k] = merged
     def take(value,dest=None):
         if isinstance(value,dict):
             value = [dict(name=k,spec=v) for k,v in value.items()]
@@ -186,7 +205,8 @@ def problems(value,spec,path,root_schema=None):
 
 
 def project(contract,base,extra,overrides):
-    props,req,strict = fields(contract)
+    root = unwrap_contract(contract)
+    props,req,strict = fields(root)
     available = {**base,**extra}
     result = {k:v for k,v in base.items() if not strict or k in props}
     errors = []
@@ -194,12 +214,14 @@ def project(contract,base,extra,overrides):
         if key in available:
             result[key]=available[key]
     for key,spec in props.items():
-        if key not in result and isinstance(spec,dict) and (spec.get('nullable') is True or
-                isinstance(spec.get('type'),list) and 'null' in spec['type']):
+        rspec = resolve_schema(spec,root) if root else spec
+        if key not in result and isinstance(rspec,dict) and (rspec.get('nullable') is True or
+                isinstance(rspec.get('type'),list) and 'null' in rspec['type']):
             result[key]=None
-    if typ(props.get('summary'))=='string' and 'summary' in result and isinstance(base.get('summary'),dict):
+    sum_spec = resolve_schema(props.get('summary'),root) if root else props.get('summary')
+    if typ(sum_spec)=='string' and 'summary' in result and isinstance(base.get('summary'),dict):
         result['summary']='，'.join(str(k)+'='+str(v) for k,v in base['summary'].items())
-    if typ(props.get('summary'))=='array' and 'summary' in result and isinstance(base.get('summary'),dict):
+    if typ(sum_spec)=='array' and 'summary' in result and isinstance(base.get('summary'),dict):
         result['summary']=[base['summary']]
     for key,val in overrides.items():
         if strict and key not in props:
@@ -224,13 +246,13 @@ def project(contract,base,extra,overrides):
     if strict and 'case_id' not in props:
         errors.append('strict contract omits required case_id')
     status = result.get('status')
-    spec = props.get('status')
+    spec = resolve_schema(props.get('status'),root) if root else props.get('status')
     if isinstance(spec,dict) and status in STATUS_NAMES and 'enum' in spec:
         result['status'] = next((v for name in STATUS_NAMES[status] for v in spec['enum']
                                  if isinstance(v,str) and norm(v)==name),status)
     for k,spec in props.items():
         if k in result:
-            errors.extend(problems(result[k],spec,k,contract if isinstance(contract,dict) else None))
+            errors.extend(problems(result[k],spec,k,root or None))
     return result,errors
 
 
@@ -339,48 +361,54 @@ def make_brief(audit, scan, v, answers, out):
     graph = v.get('knowledge_graph') or {}
     stats = audit['summary']
     cards = v.get('note_cards',[])
-    cid = audit.get('case_id')
+    cid = str(audit.get('case_id'))[:36] if audit.get('case_id') not in (None,'') else '未提供 case_id'
     kinds = collections.Counter(c['type'] for c in cards)
     skipped = sum(r['status'] in ('quarantine','skipped','excluded','file_unreadable','directory_unreadable')
                   for r in scan.get('files',[])+scan.get('directories',[]))
     internal = audit.get('internal_status',audit['status'])
-    lines = ['# 阅读批注简报 · %s' % (cid if cid not in (None,'') else '未提供 case_id'),
-             '内部状态: %s%s｜文件 %d / 批注 %d / 卡片 %d / 隔离跳过 %d' % (
-                 internal,'（result.json按封闭契约仅含允许键）' if audit.get('strict_omitted') else '',
-                 stats['files'],stats['annotations'],stats['cards'],skipped)]
+    head = ['# 阅读批注简报 · %s' % cid,
+            '内部状态: %s%s｜文件 %d / 批注 %d / 卡片 %d / 隔离跳过 %d' % (
+                internal,'（result.json按封闭契约仅含允许键）' if audit.get('strict_omitted') else '',
+                stats['files'],stats['annotations'],stats['cards'],skipped)]
     first = next(iter(cards),None)
-    chain = ('%s [%s@%s] "%s"' % (first['id'],first['source'],location(first['anchor']),first['claim'][:60])) if first else '无卡片'
-    lines.append('卡片: %s；证据链: %s' % (' / '.join('%s %d'%(k,kinds.get(k,0)) for k in NOTE['types']),chain))
+    claim_txt = ' '.join(first['claim'].split())[:60] if first else ''
+    src_name = Path(first['source']).name[:24] if first else ''
+    chain = ('%s [%s@%s] "%s"' % (first['id'][:20],src_name,location(first['anchor'])[:32],claim_txt)) if first else '无卡片'
+    mid1 = '卡片: %s；证据链: %s' % (' / '.join('%s %d'%(k,kinds.get(k,0)) for k in NOTE['types']),chain)
     aliases = graph.get('aliases',{})
     example = next(iter(aliases.items()),None)
+    ex_str = '（%s->%s）'%(Path(example[0]).name[:20],Path(example[1]).name[:20]) if example else ''
     mig = collections.Counter(m['status'] for m in graph.get('reconciliation',[]))
     reviews = collections.Counter(e['status'] for e in graph.get('review_overlay',[]))
     issue0 = next(iter(audit.get('uncertainty',[])),{})
-    lines.append('精确重复 %d%s；版本边 %d / 迁移(exact %d, migrated %d, conflict %d, orphan %d)；抑制过连 %d；overlay(%d/%d)；异常 %d%s' % (
-        len(aliases),('（%s->%s）'%example) if example else '',stats['versions'],
+    mid2 = '精确重复 %d%s；版本边 %d / 迁移(exact %d, migrated %d, conflict %d, orphan %d)；抑制过连 %d；overlay(%d/%d)；异常 %d%s' % (
+        len(aliases),ex_str,stats['versions'],
         mig.get('merged_exact',0),mig.get('migrated_reanchored',0),mig.get('conflict_preserved',0),
         mig.get('orphan_old_version',0),stats['suppressed_overlinks_count'],
         reviews.get('accepted',0),reviews.get('ungrounded_rejected',0),stats['issues'],
-        ('（首因 %s）'%(issue0.get('status') or issue0.get('reason'))) if issue0 else ''))
+        ('（首因 %s）'%str(issue0.get('status') or issue0.get('reason'))[:28]) if issue0 else '')
     matched = sum(bool(a['hits']) for a in answers)
     hit = next((h for a in answers for h in a['hits'][:1]),None)
-    unresolved_ids = [str(a.get('id')) for a in answers if not a['hits']]
-    lines.append('问答 %d/%d%s；unresolved: %s；门禁 %d/6；回滚 %s' % (
-        matched,len(answers),('（首中 %s@%s）'%(hit.get('source'),location(hit.get('anchor',{})))) if hit else '',
-        ','.join(unresolved_ids[:5]) or '无',sum(c['passed'] for c in audit.get('gates',[])),rollback_state(out)))
-    lines.append('产物: result.json, final_reply_brief.md, curation_report.md, _index/{manifest.csv,library.bib,'
-                 'annotations.json,note_cards.json,knowledge_graph.json,queries.json}, _audit/{validation.json,operations.jsonl}'
-                 + ('；诊断: $W/partial_diagnostics.json' if internal!='completed' else ''))
-    head = lines[:2]
-    middle = [lines[2]]
-    tail = lines[3:]
+    unresolved_ids = [str(a.get('id'))[:20] for a in answers if not a['hits']]
+    hit_src = Path(hit.get('source','')).name[:24] if hit else ''
+    hit_loc = location(hit.get('anchor',{}))[:32] if hit else ''
+    tail_gates = '问答 %d/%d%s；unresolved: %s；门禁 %d/6；回滚 %s' % (
+        matched,len(answers),('（首中 %s@%s）'%(hit_src,hit_loc)) if hit else '',
+        ','.join(unresolved_ids[:3]) or '无',sum(c['passed'] for c in audit.get('gates',[])),rollback_state(out))
+    tail_files = ('产物: result.json, final_reply_brief.md, curation_report.md, _index/{manifest.csv,library.bib,'
+                  'annotations.json,note_cards.json,knowledge_graph.json,queries.json}, _audit/{validation.json,operations.jsonl}'
+                  + ('；诊断: $W/partial_diagnostics.json' if internal!='completed' else ''))
+    tail = [tail_gates,tail_files]
     reserved = sum(len(x)+1 for x in head+tail)
-    kept_mid = [x for x in middle if reserved+len(x)+1<=1100]
-    ordered = head+kept_mid+tail
-    text = '\n'.join(ordered)+'\n'
+    kept_mid = []
+    for line in (mid1,mid2):
+        if reserved+len(line)+1<=1100:
+            kept_mid.append(line)
+            reserved += len(line)+1
+    text = '\n'.join(head+kept_mid+tail)+'\n'
     if len(text)>1100:
         kept = []
-        for line in ordered:
+        for line in head+tail:
             if sum(len(x)+1 for x in kept)+len(line)+1>1100:
                 break
             kept.append(line)

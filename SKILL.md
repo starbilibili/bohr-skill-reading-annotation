@@ -29,7 +29,7 @@ W="${WORK_DIR:-/app/work}"
 O="${OUTPUT_DIR:-/app/output}"
 export S I W O
 mkdir -p "$W" "$O"
-ls "$I" | head -n 40
+ls "$I" | head -n 40 | head -c 1500
 wc -c "$I/case.json" "$I/task.md" 2>/dev/null || true
 python3 -B "$S/scripts/scan_and_extract.py" --bootstrap --input "$I" --work "$W" --output "$O" --summary --max-chars 3500
 ```
@@ -142,6 +142,7 @@ export S I W O
 mkdir -p "$W" "$O"
 R="${RECOVERY_DIR:?set RECOVERY_DIR to an isolated recovery directory (never $I)}"
 [ "$R" != "$I" ] || { echo "RECOVERY_DIR must not point to INPUT_DIR ($I)" >&2; exit 2; }
+case "${R%/}/" in "${I%/}/"*) echo "RECOVERY_DIR must not be inside INPUT_DIR ($I)" >&2; exit 2;; esac
 export R
 python3 -B "$S/scripts/materialize_and_rollback.py" --output "$R" --rollback --verify --max-chars 3500
 ```

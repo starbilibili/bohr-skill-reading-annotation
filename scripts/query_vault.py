@@ -72,10 +72,12 @@ def validate_requests(items):
     for item in items:
         if not isinstance(item,dict):
             raise ValueError('each question must be an object with id/question/kind/filters')
-        text = item.get('query') or item.get('question') or ''
+        text = next((item[k] for k in ('query','question','检索式','问题','查询','q','prompt','text','request')
+                     if isinstance(item.get(k),str) and item[k].strip()),'')
         kind = item.get('kind') or ''
         nested = item.get('filters') if isinstance(item.get('filters'),dict) else {}
-        values = [text,kind]+[item.get(k) for k in FIELDS]+list(nested.values())
+        values = ([text,kind]+[item.get(k) for k in FIELDS]+[item.get(k) for k in PLURALS]
+                  +list(nested.values()))
         filled = [v for v in values if v not in (None,'',[],{})]
         if not any(isinstance(v,str) and v.strip() or not isinstance(v,str) for v in filled):
             raise ValueError('question %r has no query, kind or filters' % item.get('id'))
@@ -119,28 +121,45 @@ def slim_answers(answers, max_chars):
         slim.append(item)
     if len(dump(slim)) <= max_chars:
         return dump(slim)
-    for item in slim:
-        while item['hits'] and len(dump(slim)) > max_chars:
-            item['hits'] = item['hits'][:max(1,len(item['hits'])//2)]
+    while any(item['hits'] for item in slim) and len(dump(slim)) > max_chars:
+        for item in slim:
+            hits = item['hits']
+            if not hits:
+                continue
+            item['hits'] = hits[:len(hits)//2] if len(hits)>1 else []
             item['hits_truncated'] = True
+            if len(dump(slim)) <= max_chars:
+                break
+    if len(dump(slim)) > max_chars:
+        for item in slim:
+            item.pop('retrieval_diagnostics',None)
     return bounded_json(slim,max_chars)
 
 
 def summarize(answers, offset, max_chars, queries_file):
+    offset = max(0, offset)
     items = []
+    def payload_for(rows):
+        data = dict(queries_file=str(queries_file),total=len(answers),offset=offset,answers=rows,
+                    truncated=offset+len(rows)<len(answers))
+        if offset+len(rows)<len(answers):
+            data['next_offset'] = offset+len(rows)
+        return data
     for answer in answers[offset:offset+20]:
         hit = next(iter(answer.get('hits',[])),{})
         anchor = {k:v for k,v in (hit.get('anchor') or {}).items()
                   if k in ('page','line','paragraph','record','offset','selector','citekey','native_id')}
-        items.append(dict(id=answer.get('id'),query=answer.get('query'),kind=answer.get('kind'),
-                          status=answer.get('status'),
-                          total_hits=answer.get('retrieval_diagnostics',{}).get('total',0),
-                          top_hit=dict(id=hit.get('id'),source=hit.get('source'),anchor=anchor,
-                                       snippet=(hit.get('snippet') or '')[:120]) if hit else None,
-                          suggested_relaxations=answer.get('suggested_relaxations',[])[:2]))
-    payload = dict(queries_file=str(queries_file),total=len(answers),offset=offset,answers=items,
-                   truncated=offset+len(items)<len(answers))
-    return bounded_json(payload,max_chars,trim_list_keys=('answers',))
+        row = dict(id=answer.get('id'),query=(answer.get('query') or '')[:160],kind=answer.get('kind'),
+                   status=answer.get('status'),
+                   total_hits=answer.get('retrieval_diagnostics',{}).get('total',0),
+                   top_hit=dict(id=hit.get('id'),source=hit.get('source'),anchor=anchor,
+                                snippet=(hit.get('snippet') or '')[:120]) if hit else None,
+                   suggested_relaxations=answer.get('suggested_relaxations',[])[:2])
+        candidate = items + [row]
+        if max_chars > 0 and items and len(dump(payload_for(candidate))) > max_chars:
+            break
+        items = candidate
+    return bounded_json(payload_for(items),max_chars,trim_list_keys=('answers',))
 
 
 def field_text(value):

@@ -237,7 +237,9 @@ def build(work,overlay=None):
                 continue
             a = by_id.get(edit['annotation_id'])
             claim = edit.get('claim','')
-            basis = edit.get('basis','quote')
+            raw_basis = edit.get('basis')
+            bases = [b for b in ('quote','comment') if a and a.get(b)]
+            basis = raw_basis if isinstance(raw_basis,str) and raw_basis else (bases[0] if len(bases)==1 else 'quote' if raw_basis is None else '')
             kind = edit.get('type')
             if (not a or kind not in NOTE['types'] or basis not in ('quote','comment') or
                     not isinstance(claim,str) or not claim.strip() or claim not in a[basis] or
