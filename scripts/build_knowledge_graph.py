@@ -228,6 +228,13 @@ def build(work,overlay=None):
             if not isinstance(edit,dict) or not isinstance(edit.get('annotation_id'),str):
                 reviews.append(dict(status='ungrounded_rejected',edit=edit))
                 continue
+            semantic = [edit.get(k) for k in ('type','basis','claim','reason')]
+            if isinstance(raw,dict) and 'cards' in raw and all(
+                    value is None or isinstance(value,str) and not value.strip() for value in semantic):
+                continue
+            if any(isinstance(value,str) and value.strip() and has_placeholder(value) for value in semantic):
+                reviews.append(dict(status='ungrounded_rejected',reason='placeholder_rejected',edit=edit))
+                continue
             a = by_id.get(edit['annotation_id'])
             claim = edit.get('claim','')
             basis = edit.get('basis','quote')
@@ -252,6 +259,31 @@ def build(work,overlay=None):
 if __name__=='__main__':
     p = cli(__doc__)
     p.add_argument('--review-overlay','--review_overlay',type=Path)
+    p.add_argument('--emit-skeleton',action='store_true')
+    p.add_argument('--summary',action='store_true')
+    p.add_argument('--json',action='store_true',dest='json_out')
+    p.add_argument('--max-chars',type=int,default=3500)
     args = p.parse_args()
     v = build(args.work,args.review_overlay)
-    print(len(v['annotations']),'annotations,',len(v['note_cards']),'cards')
+    if args.emit_skeleton:
+        from scan_and_extract import emit_card_skeleton
+        emit_card_skeleton(args.work,v['annotations'])
+    graph = v['knowledge_graph']
+    rejected = [e for e in graph.get('review_overlay',[]) if e.get('reason')=='placeholder_rejected']
+    if rejected:
+        print(bounded_json(dict(error='placeholder_rejected',
+                                annotation_ids=[e['edit'].get('annotation_id') for e in rejected
+                                                if isinstance(e.get('edit'),dict)],
+                                fix='Replace TODO/TBD/placeholder/待填 with a contiguous verbatim span from the annotation.'),
+                           args.max_chars,trim_list_keys=('annotation_ids',)))
+        sys.exit(2)
+    if args.summary or args.json_out:
+        payload = dict(run_id=v['run_id'],annotations=len(v['annotations']),note_cards=len(v['note_cards']),
+                       aliases=len(graph.get('aliases',{})),versions=len(graph.get('versions',[])),
+                       reconciliation_counts=dict(collections.Counter(m['status'] for m in graph.get('reconciliation',[]))),
+                       edges=len(graph.get('edges',[])),suppressed_overlinks_count=graph.get('suppressed_overlinks_count',0),
+                       review_overlay_counts=dict(collections.Counter(e['status'] for e in graph.get('review_overlay',[]))),
+                       unresolved_count=len(graph.get('unresolved',[])))
+        print(bounded_json(payload,args.max_chars))
+    else:
+        print(len(v['annotations']),'annotations,',len(v['note_cards']),'cards')

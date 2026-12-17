@@ -4,6 +4,12 @@
 
 **第一次使用**　从包根目录按 [最小演练](examples/minimal_walkthrough.md) 操作。Agent 的分步指令见 [SKILL.md](SKILL.md)。可将整个目录作为 Skill 安装，保持 scripts、config 与 SKILL.md 相对位置。配置按脚本所在目录解析，与调用者工作目录无关。
 
+**3 步换成你自己的科研阅读库**
+
+1. 把待整理材料放入一个只读输入目录，附上含 case_id 的 case.json（可选 task.md、questions、output_contract）。
+2. 设 `S` 为本包根目录（平台用 `SKILL_DIR`），`I/W/O` 指向互不嵌套的输入/工作/输出目录；每段命令独立自举这些变量，不跨回合继承，不使用 cd。
+3. 依次运行 scan_and_extract（--bootstrap 保底 / --emit-skeleton 空骨架）→ build_knowledge_graph → materialize_and_rollback → query_vault → validate_and_pack；所有回显带 `--summary --max-chars 3500`，最终答复直接引用 `$O/final_reply_brief.md`。
+
 ## 环境与来源
 
 |组件|用途|安装与边界|
@@ -21,14 +27,14 @@
 
 |脚本|参数|读取与写入|
 |---|---|---|
-|scan_and_extract.py|--input、--work、可重复 --exclude GLOB、--stdlib-only|按名称或相对路径匹配排除式，生成 scan.json，含原始抽取文本和权限清单|
-|build_knowledge_graph.py|--work、--review-overlay FILE（也接受 --review_overlay）|scan.json → vault.json，建立规范源、版本、批注、卡片、图与精修记录|
-|materialize_and_rollback.py|--work、--output、--no-copy 或 --rollback [--verify]|生成 materialization.json 与实际副本、卡片和索引，回滚仅需输出目录|
-|query_vault.py|--work、--case FILE、--query / -q、--kind、--limit N、--save 及下列过滤器|读 scan.json 与 vault.json。无单次条件时批量读取原工单或 --case，写 queries.json。单次默认只打印，--save 用单次结果替换工作批次|
-|validate_and_pack.py|--work、--output、--checkpoint、--projection JSON或FILE|扫描后可先写 partial。最终按工作区状态检查并更新结果、报告、验证与检索快照|
-|self_check.py|--stdlib-only|临时生成材料，运行 21 组断言并清理。第 12 组交叉比较两种路径，第 14 组在同一目录演练双轨刷新|
+|scan_and_extract.py|--input、--work、--output/--out、--case、可重复 --exclude GLOB、--stdlib-only、--bootstrap、--emit-skeleton、--inspect-input、--summary、--max-chars N、--offset N、--limit N、--entry PATH|生成 scan.json（原始抽取文本和权限清单）。--bootstrap 在缺失 case.json/task.md 或扫描异常时仍落盘 scan_bootstrap.json、partial_diagnostics.json、双空骨架与契约合法的 result.json+简报；--emit-skeleton 生成 note_cards_skeleton.json 与 questions_skeleton.json|
+|build_knowledge_graph.py|--work、--review-overlay FILE（也接受 --review_overlay）、--emit-skeleton、--summary、--json、--max-chars N|scan.json → vault.json。空骨架行安全跳过；TODO/TBD/placeholder/待填 占位文本硬拦截并退出码 2|
+|materialize_and_rollback.py|--work、--output、--no-copy 或 --rollback [--verify]、--summary、--max-chars N|生成 materialization.json 与实际副本、卡片和索引；stdout 恒为 <= max-chars 的合法 JSON，超长 failures 安全裁剪并提示完整审计路径|
+|query_vault.py|--work、--case FILE、--questions FILE、--query / -q、--kind、--limit N、--save、--summary、--max-chars N、--offset N 及下列过滤器|批量全量写 queries.json，stdout 限流摘要。--questions 剥离 _ 引导键并拒绝空问题/占位符（退出码 2）|
+|validate_and_pack.py|--work、--output、--checkpoint、--projection JSON或FILE、--summary、--json、--max-chars N|扫描后可先写 partial。核心工作文件缺失/损坏时自动 fallback：保留已物化 library/ 与 _index/，更新合法 result.json、partial_diagnostics.json 与简报并退出码 2|
+|self_check.py|--stdlib-only、--strict-github、--skip-compliance、--compliance-only|临时生成材料，运行 22 组断言并清理，附全包静态合规检查。默认 `python3 -B scripts/self_check.py`（不加 -S，允许探测可选解析器）；仅隔离测试用 `python3 -B -S scripts/self_check.py --stdlib-only`。双模式 core_sha256 必须一致；--strict-github 匿名核验公开仓双 HTTP 200|
 
-退出码 0 代表该命令执行完毕，未命中、检查点和有缺口但门禁有效的结果也可返回 0。退出码 1 表示回归失败、物化冲突、回滚或门禁失败等，2 表示命令行参数错误。解析失败按文件隔离。脚本输入错误可能打印 Python 异常，修正后从最近完整阶段重跑。
+退出码 0 代表该命令执行完毕，未命中、检查点和有缺口但门禁有效的结果也可返回 0。退出码 1 表示回归失败、物化冲突、回滚或门禁失败等；2 表示命令行参数错误、bootstrap 阻断（输入缺失/损坏）、占位符拦截或不可恢复 fallback。解析失败按文件隔离。返回 2 时严禁删除已落盘 library/ 与 _index/，先查 partial_diagnostics.json 与 _audit/validation.json 再如实交接。
 
 ### 查询接口
 
@@ -47,6 +53,8 @@
 |位置|内容|
 |---|---|
 |result.json、curation_report.md|原契约投影及六章交接报告|
+|final_reply_brief.md|<=1,100 字符直出简报：状态、卡片分布、证据链、重复/迁移、问答命中、门禁与产物路径|
+|工作区 partial_diagnostics.json、scan_bootstrap.json|降级/启动诊断：阻断原因、契约省略键、门禁明细与恢复动作（schemas/partial_diagnostics.schema.json 定义结构）|
 |_index/documents.json、directories.json、manifest.csv|逐项元数据、目录和权限、别名、复制去向及状态|
 |_index/library.bib|仅导出有源键且含可用字段的记录，允许空。原始 file 字段供追溯，副本位置按 manifest.csv 的 destination 查找|
 |_index/annotations.json、note_cards.json、knowledge_graph.json|批注数组、卡片数组、边与版本决定。字段见 config 和引用指南|
@@ -59,5 +67,5 @@
 - [锚点与解析边界](references/anchor_and_ocr_guide.md) 说明 PDF、扫描件和各类轻量解析器的适用范围。
 - [版本与恢复](references/versioning_and_recovery.md) 说明来源优先级、审阅追加、删除保护与验证范围。
 - [输出契约](references/output_contract_checklist.md) 说明投影、严格白名单与失败排查。
-- 维护词表时编辑 terms 下的中文键、英文 aliases 及 broader_terms。默认 52 条，调整规模后同步修改回归期望。颜色映射仅根据本批资料的显式约定填写。每次变更后运行默认与 --stdlib-only 回归，再在新目录复建。
+- 维护词表时编辑 terms 下的中文键、英文 aliases 及 broader_terms。默认 52 条，调整规模后同步修改回归期望。config/*.yaml 仅支持缩进映射/序列、基础标量与 JSON 风格行内值，不展开别名或多行块；颜色映射仅根据本批资料的显式约定填写。每次变更后运行默认与 --stdlib-only 回归，再在新目录复建。
 - 版本 1.0，代码、配置与文档采用 [MIT](LICENSE)。输入材料及其衍生内容的权限由来源决定。

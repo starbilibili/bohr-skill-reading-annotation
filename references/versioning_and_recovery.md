@@ -15,13 +15,16 @@ review_overlay 为 JSON 数组，也可用带 cards 数组的对象。每条包�
 
 ## 真实恢复演练
 
-在包根执行。W 为已扫描并构图的工作区。演练目录独立于最终交付目录和输入目录。
+每段命令独立自举变量。S 为本包根目录（平台用 SKILL_DIR），W 为已扫描并构图的工作区。演练目录 R 独立于最终交付目录和输入目录，且不得指向输入。
 
 ```sh
-R=$(mktemp -d)
-python3 -B scripts/materialize_and_rollback.py --work "$W" --output "$R"
-python3 -B scripts/materialize_and_rollback.py --output "$R" --rollback --verify
-cat "$R/_audit/operations.jsonl"
+export PYTHONDONTWRITEBYTECODE=1
+S="${SKILL_DIR:-/skills/weekly-skill}"
+[ -d "$S/scripts" ] || { echo "Invalid SKILL_DIR: $S" >&2; exit 2; }
+R="${RECOVERY_DIR:?set RECOVERY_DIR to an isolated recovery directory}"
+python3 -B "$S/scripts/materialize_and_rollback.py" --work "$W" --output "$R" --max-chars 3500
+python3 -B "$S/scripts/materialize_and_rollback.py" --output "$R" --rollback --verify --max-chars 3500
+head -n 60 "$R/_audit/operations.jsonl"
 ```
 
 复制先关闭临时文件，再复制源属性并核对哈希。在目标目录尝试硬链接临时文件，失败且目标仍为空时使用原子替换。源文件从不与副本共用 inode。文件名冲突不覆盖。重复运行时同哈希目标记 reuse，外来同内容文件不会因此取得可删除资格。
@@ -29,3 +32,5 @@ cat "$R/_audit/operations.jsonl"
 回滚按日志逆序核对本目录历次尚未撤销的 create 与 mkdir。只删除未改变的受管文件和空目录。修改过的文件、非空目录、符号链接会阻止对应删除。--verify 检查登记目标消失及有复制记录的原件哈希。没有活跃记录时不能宣称验证成功。保留操作日志、验证报告、result.json 和 curation_report.md 历史快照；_index/queries.json 属于受管索引。复建时重新执行物化、检索和封装。
 
 先保存冲突文件再决定如何处置。若进程在发布与写日志之间中断，可能留下未登记文件。请对照原始清单逐一核对，换空目录重建，不批量删除。只使用自己生成并保管的日志，不对第三方提供的输出目录执行回滚。
+
+核心工作文件（scan.json/vault.json/materialization.json）缺失或损坏时，validate_and_pack.py 自动进入 fallback：保留已物化 library/ 与 _index/，落盘契约合法的 result.json、$W/partial_diagnostics.json（阻断原因、契约省略键、门禁明细与恢复动作）与 <=1,100 字符的 final_reply_brief.md，并返回退出码 2。此时严禁删除既有交付，先按诊断修复再从最近完整阶段重跑。

@@ -1,4 +1,5 @@
 """Generate temporary fixtures. No downloads, retained answers or case dependencies."""
+import ast
 import traceback
 from unittest.mock import patch
 from _vault_common import *
@@ -6,7 +7,7 @@ from scan_and_extract import scan
 from build_knowledge_graph import build
 from materialize_and_rollback import materialize,rollback,active
 from query_vault import search,questions,run
-from validate_and_pack import pack,projection,project
+from validate_and_pack import pack,projection,project,problems,match_heading
 
 
 def pdf(lines,annots=False,encrypted=False):
@@ -70,8 +71,123 @@ def check(condition,message):
         raise AssertionError(message)
 
 
-def main(mode):
+def compliance():
+    errors=[]
+    files=sorted(p for p in ROOT.rglob('*') if p.is_file())
+    if len(files)>50:
+        errors.append('too many files: %d'%len(files))
+    total=0
+    host_re=re.compile(r"/(?:"+"Users"+r"|"+"home"+r")/")
+    win='C:'+chr(92)
+    secret_re=re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}')
+    for path in files:
+        rel=path.relative_to(ROOT).as_posix()
+        if path.is_symlink():
+            errors.append('symlink: '+rel)
+        if '__pycache__' in path.parts or '.DS_Store' in path.parts or path.suffix=='.pyc':
+            errors.append('cache or junk: '+rel)
+        size=path.stat().st_size
+        total+=size
+        if size>500*1024:
+            errors.append('oversize: '+rel)
+        data=path.read_bytes()
+        if b'\0' in data:
+            errors.append('binary: '+rel)
+        try:
+            text=data.decode('utf-8')
+        except UnicodeDecodeError:
+            errors.append('non-utf8: '+rel)
+            continue
+        if host_re.search(text) or win in text:
+            errors.append('host path: '+rel)
+        if secret_re.search(text):
+            errors.append('secret: '+rel)
+        if path.suffix=='.py':
+            try:
+                ast.parse(text)
+            except SyntaxError as exc:
+                errors.append('syntax: '+rel+' '+str(exc))
+    if total>2*1024*1024:
+        errors.append('package too large: %d'%total)
+    skill=(ROOT/'SKILL.md').read_text('utf-8')
+    front=re.match(r'^---\n(.*?)\n---\n',skill,re.S)
+    if not front:
+        errors.append('SKILL frontmatter missing')
+    else:
+        keys=re.findall(r'(?m)^([A-Za-z_-]+):',front[1])
+        if keys!=['name','description']:
+            errors.append('frontmatter keys: '+str(keys))
+        desc=re.search(r'(?m)^description: "(.*)"$',front[1])
+        if not desc or ': ' in desc[1] or '"' in desc[1] or len(desc[1])>1024:
+            errors.append('description scalar invalid')
+    for bad in (r'(?m)^\s*cd\s',r'(?m)^\s*set -e',r'(?m)^\s*cat\s',r'\b16384\b'):
+        if re.search(bad,skill):
+            errors.append('forbidden command in SKILL.md: '+bad)
+    for line in skill.splitlines():
+        if '-S' in line and '--stdlib-only' not in line and 'python3' in line:
+            errors.append('misleading -S: '+line.strip()[:80])
+    for match in re.finditer(r'(?:references|config|examples)/|README\.md',skill):
+        prefix=skill[max(0,match.start()-4):match.start()]
+        if not prefix.endswith('$S/'):
+            errors.append('unanchored package path near: '+skill[match.start():match.start()+40].replace('\n',' '))
+    for block in re.findall(r'```sh\n(.*?)```',skill,re.S):
+        for token in ('export PYTHONDONTWRITEBYTECODE=1','S="${SKILL_DIR:-/skills/weekly-skill}"',
+                      '[ -d "$S/scripts" ]','mkdir -p "$W" "$O"'):
+            if token not in block:
+                errors.append('sh block missing bootstrap token: '+token)
+    sub=(ROOT/'SUBMISSION.md').read_text('utf-8')
+    lines=sub.splitlines()
+    if not 55<=len(lines)<=68:
+        errors.append('SUBMISSION lines: %d'%len(lines))
+    heads=re.findall(r'(?m)^## (.+)$',sub)
+    if heads!=['好任务','好作品','好效果']:
+        errors.append('SUBMISSION sections: '+str(heads))
+    after=sub.split('## 好效果',1)[1].strip().splitlines()[0] if '## 好效果' in sub else ''
+    if not after.startswith('**声明：'):
+        errors.append('SUBMISSION disclaimer not first line of 好效果')
+    if 'local_tests' in sub:
+        errors.append('SUBMISSION mentions local_tests')
+    for path in (ROOT/'examples').rglob('*.md'):
+        if 'ILLUSTRATIVE_EXAMPLE_ONLY' not in path.read_text('utf-8'):
+            errors.append('example missing marker: '+path.name)
+    url=(ROOT/'GITHUB_URL.txt').read_text('utf-8') if (ROOT/'GITHUB_URL.txt').is_file() else ''
+    if not re.fullmatch(r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\n?',url):
+        errors.append('GITHUB_URL invalid')
+    return errors
+
+
+def strict_github():
+    import urllib.request
+    errors=[]
+    path=ROOT/'GITHUB_URL.txt'
+    if not path.is_file():
+        return ['GITHUB_URL.txt missing']
+    lines=path.read_text('utf-8').splitlines()
+    url=lines[0].strip()
+    if not re.fullmatch(r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',url):
+        return ['GITHUB_URL first line invalid']
+    if len(lines)>1 and not (ROOT/lines[1].strip()).is_file():
+        errors.append('second line must be an existing relative path')
+    owner,repo=url.rsplit('/',2)[-2:]
+    raw='https://raw.githubusercontent.com/%s/%s/main/SKILL.md'%(owner,repo)
+    body=''
+    for target in (url,raw):
+        try:
+            with urllib.request.urlopen(target,timeout=30) as resp:
+                if resp.status!=200:
+                    errors.append('HTTP %s for %s'%(resp.status,target))
+                if target==raw:
+                    body=resp.read().decode('utf-8','replace')
+        except Exception as exc:
+            errors.append('fetch failed %s: %s'%(target,str(exc)[:160]))
+    if body and 'name: reading-annotation-knowledge-vault' not in body:
+        errors.append('remote SKILL.md name mismatch')
+    return errors
+
+
+def main(mode,args):
     passed=total=0
+    core={}
     with tempfile.TemporaryDirectory(prefix='vault-test-') as tmp:
         base=Path(tmp)
         root,work,out=base/'in',base/'work',base/'out'
@@ -265,6 +381,8 @@ def main(mode):
                 metrics.append(dict(hashes=[r['sha256'] for r in s['files']],annotations=v['annotations'],
                                     cards=v['note_cards'],graph=v['knowledge_graph']))
             check(metrics[0]==metrics[1],'mode divergence')
+            core['uid']=uid(metrics[0])
+            core['sha256']=digest(json.dumps([metrics[0]],ensure_ascii=False,sort_keys=True).encode())
             print('Core',len(metrics[0]['hashes']),'files',len(metrics[0]['annotations']),'annotations',
                   len(metrics[0]['cards']),'cards',uid(metrics[0]))
         test('12 default / stdlib conservation',parity)
@@ -359,6 +477,7 @@ def main(mode):
             other.extract_text.return_value='Rescued page'
             reader.PdfReader.return_value.pages=[other]
             with patch.dict(sys.modules,fitz=fitz,pypdf=reader), patch('shutil.which',return_value='pdftotext'), \
+                    patch.dict(os.environ,{'S4_STDLIB_ONLY':''}), \
                     patch('subprocess.run',return_value=subprocess.CompletedProcess([],0,b'\xff')) as proc:
                 p=parse_pdf(broken,root/'unused',False)
                 check(proc.called and fitz.open.called and p['text']=='Rescued page' and p['backend']=='pypdf',p)
@@ -509,11 +628,218 @@ def main(mode):
                   'datum' in sections[3] and 'book_v' in sections[3] and 'shorter phrase' in sections[3]
                   and 'output_contract' in sections[4] and '--rollback --verify' in sections[5],report)
         test('21 six Markdown tables / evidence / contract aliases',handoff)
+
+        def run_cli(script,*argv):
+            env = dict(os.environ,PYTHONDONTWRITEBYTECODE='1')
+            if mode:
+                env['S4_STDLIB_ONLY']='1'
+            cmd=[sys.executable,'-B']+(['-S'] if mode else [])+[str(ROOT/'scripts'/script)]+list(map(str,argv))
+            return subprocess.run(cmd,cwd=str(base),capture_output=True,text=True,timeout=180,env=env)
+
+        def ok_json(proc,code=0):
+            check(proc.returncode==code,(proc.returncode,proc.stdout[:300],proc.stderr[-300:]))
+            obj=json.loads(proc.stdout)
+            check(len(proc.stdout)<=3500,len(proc.stdout))
+            return obj
+
+        def v2_bootstrap():
+            src,w,o=base/'boot',base/'bw',base/'bo'
+            src.mkdir()
+            write(src/'note.md','==证据==')
+            state=ok_json(run_cli('scan_and_extract.py','--bootstrap','--input',src,'--work',w,'--output',o,'--summary','--max-chars',3500))
+            check(state['case_json_status']=='missing' and state['input_readable'],state)
+            for name in ('scan_bootstrap.json','partial_diagnostics.json','note_cards_skeleton.json','questions_skeleton.json','scan.json'):
+                check((w/name).is_file(),name)
+            for name in ('result.json','curation_report.md','final_reply_brief.md','_audit/validation.json'):
+                check((o/name).is_file(),name)
+            brief=(o/'final_reply_brief.md').read_text('utf-8')
+            check(len(brief)<=1100 and 'partial' in brief,brief)
+            check(len(re.findall('^## ',(o/'curation_report.md').read_text('utf-8'),re.M))==6,'report sections')
+            write(src/'case.json',dict(case_id='boot',output_contract=dict(
+                properties=dict(summary=dict(type='object')),required=['summary'],additionalProperties=False)))
+            ok_json(run_cli('scan_and_extract.py','--bootstrap','--input',src,'--work',w,'--output',o,'--summary','--max-chars',3500))
+            result=load(o/'result.json')
+            check(set(result)=={'summary'},result)
+            diag=load(w/'partial_diagnostics.json')
+            check(diag['omitted_fields_due_to_strict']==['case_id','status'] and diag['internal_status']=='partial',diag)
+            w2,o2=base/'bw2',base/'bo2'
+            state=ok_json(run_cli('scan_and_extract.py','--bootstrap','--input',base/'absent','--work',w2,'--output',o2,'--summary','--max-chars',3500),2)
+            check(not state['input_readable'],state)
+            check((w2/'scan_bootstrap.json').is_file() and (o2/'result.json').is_file(),'fallback files')
+            check(len((o2/'final_reply_brief.md').read_text('utf-8'))<=1100,'fallback brief')
+
+        def v2_skeleton():
+            src,w,o=base/'skel',base/'kw',base/'ko'
+            write(src/'case.json',dict(case_id='skel',questions=['交叉验证']))
+            write(src/'doc.md','==交叉验证方法==')
+            ok_json(run_cli('scan_and_extract.py','--input',src,'--work',w,'--emit-skeleton','--summary','--max-chars',3500))
+            skeleton=load(w/'note_cards_skeleton.json')
+            check(skeleton['cards'] and all(c['claim']=='' and c['type']=='' for c in skeleton['cards']),skeleton)
+            ok_json(run_cli('build_knowledge_graph.py','--work',w,'--summary','--max-chars',3500))
+            ok_json(run_cli('build_knowledge_graph.py','--work',w,'--review-overlay',w/'note_cards_skeleton.json','--summary','--max-chars',3500))
+            check(load(w/'vault.json')['knowledge_graph']['review_overlay']==[],'empty skeleton rows must be skipped')
+            bad=json.loads(json.dumps(skeleton))
+            bad['cards'][0]['claim']='TODO'
+            write(w/'bad_overlay.json',bad)
+            err=ok_json(run_cli('build_knowledge_graph.py','--work',w,'--review-overlay',w/'bad_overlay.json','--summary','--max-chars',3500),2)
+            check(err['error']=='placeholder_rejected',err)
+            for text in ('待填','placeholder','TBD'):
+                write(w/'bad_q.json',dict(questions=[dict(id='Q1',question=text)]))
+                ok_json(run_cli('query_vault.py','--work',w,'--questions',w/'bad_q.json','--summary','--max-chars',3500),2)
+            write(w/'empty_q.json',dict(questions=[dict(id='Q1',question='')]))
+            ok_json(run_cli('query_vault.py','--work',w,'--questions',w/'empty_q.json','--summary','--max-chars',3500),2)
+            write(w/'good_q.json',dict(_guide='keep wording',questions=[dict(id='Q1',question='交叉验证')]))
+            ok_json(run_cli('query_vault.py','--work',w,'--questions',w/'good_q.json','--summary','--max-chars',3500))
+            check(load(w/'queries.json')['answers'][0]['hits'],'good questions')
+            check(not has_placeholder('占位性病变') and has_placeholder('待填') and has_placeholder('TODO'),'medical guard')
+
+        def v2_schema():
+            contract={'$defs':{'note':{'type':'object','nullable':True,'properties':{'name':{'type':'string','minLength':None}}}},
+                      'schema':{'properties':{'summary':{'type':'string'},
+                                              'note':{'$ref':'#/$defs/note'},
+                                              'flag':True,
+                                              'merged':{'allOf':[{'type':'string'},True]},
+                                              'status':{'enum':['ok','incomplete']}},
+                                'required':['summary','note'],'additionalProperties':False}}
+            result,errors=project(contract,dict(case_id='strict',summary='ready',note=None,status='partial'),{},{})
+            check(set(result)=={'summary','note','status'} and result['status']=='incomplete',(result,errors))
+            check(errors==['strict contract omits required case_id'],errors)
+            check(problems('x',{'type':'string','minLength':None},'f')==[],'null minLength')
+            check(problems(None,{'$ref':'#/$defs/note'},'f',contract)==[],'ref nullable')
+            check(problems('ok',{'allOf':[{'type':'string'},True]},'f')==[],'allOf merge')
+            check(problems(1,False,'f')==['f forbidden by schema'],'bool subschema')
+            check(problems({'a':1},{'additionalProperties':{'type':'string'}},'f')==['f.a expected string'],'addl subschema')
+            src,w,o=base/'strict',base/'stw',base/'sto'
+            write(src/'case.json',dict(case_id='strict',output_contract=contract))
+            write(src/'doc.md','==证据==')
+            scan(src,w,stdlib=mode)
+            build(w)
+            materialize(w,o)
+            run(w)
+            pack(w,o)
+            result=load(o/'result.json')
+            check(set(result)=={'summary','note','status'} and 'case_id' not in result,result)
+            check(load(o/'_audit/validation.json')['case_id']=='strict','audit keeps id')
+            diag=load(w/'partial_diagnostics.json')
+            check(diag['omitted_fields_due_to_strict']==['case_id'] and diag['internal_status']=='partial',diag)
+
+        def v2_fallback():
+            src,w,o=base/'fb',base/'fbw',base/'fbo'
+            write(src/'case.json',dict(case_id='fb'))
+            write(src/'doc.md','==证据==')
+            scan(src,w,stdlib=mode)
+            build(w)
+            materialize(w,o)
+            (w/'materialization.json').unlink()
+            payload=ok_json(run_cli('validate_and_pack.py','--work',w,'--output',o,'--summary','--max-chars',3500),2)
+            check(payload['internal_status']=='partial',payload)
+            check((o/'library'/'doc.md').is_file(),'library preserved')
+            check(load(o/'result.json')['case_id']=='fb','result updated')
+            check((w/'partial_diagnostics.json').is_file() and len((o/'final_reply_brief.md').read_text('utf-8'))<=1100,'diag and brief')
+
+        def v2_limits():
+            src,w,o=base/'big',base/'bigw',base/'bigo'
+            write(src/'case.json',dict(case_id='big',questions=[{'id':'Q%d'%i,'query':'研究数据'} for i in range(30)]))
+            write(src/'bulk.md','\n'.join('==研究数据 Entity-X %d=='%i for i in range(40)))
+            for i in range(12):
+                write(src/('copy%d.md'%i),(src/'bulk.md').read_text())
+            for i in range(1,9):
+                write(src/('bulk_v%d.md'%i),'==研究数据 Entity-X 0==\n'*(i+1))
+            ok_json(run_cli('scan_and_extract.py','--input',src,'--work',w,'--summary','--max-chars',3500))
+            ok_json(run_cli('build_knowledge_graph.py','--work',w,'--summary','--max-chars',3500))
+            vault=load(w/'vault.json')
+            for doc in vault['documents'][:15]:
+                path=o/'library'/doc['path']
+                path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_text('foreign')
+            proc=run_cli('materialize_and_rollback.py','--work',w,'--output',o,'--summary','--max-chars',3500)
+            check(proc.returncode==1,(proc.returncode,proc.stderr[-200:]))
+            payload=json.loads(proc.stdout)
+            check(len(proc.stdout)<=3500,'materialize stdout')
+            check(payload.get('failures_truncated') and payload.get('total_failures',0)>10,sorted(payload))
+            ok_json(run_cli('query_vault.py','--work',w,'--kind','duplicates','--max-chars',3500))
+            ok_json(run_cli('query_vault.py','--work',w,'--kind','versions','--max-chars',3500))
+            ok_json(run_cli('query_vault.py','--work',w,'--summary','--max-chars',3500))
+            proc=run_cli('validate_and_pack.py','--work',w,'--output',o,'--summary','--max-chars',3500)
+            check(proc.returncode in (1,2),proc.returncode)
+            json.loads(proc.stdout)
+            check(len(proc.stdout)<=3500,'pack stdout')
+
+        def v2_brief():
+            src,w,o=base/'brief',base/'brw',base/'bro'
+            write(src/'case.json',dict(case_id='brief',questions=['证据','missingterm']))
+            write(src/'b_v1.md','第2页 ==证据==')
+            write(src/'b_v2.md','第5页 ==证据==')
+            write(src/'dup.md','第2页 ==证据==')
+            scan(src,w,stdlib=mode)
+            build(w)
+            materialize(w,o)
+            run(w)
+            audit=pack(w,o)
+            brief=(o/'final_reply_brief.md').read_text('utf-8')
+            check(len(brief)<=1100,'brief length')
+            tokens=['卡片','证据链','精确重复','迁移','问答','门禁','result.json','curation_report.md']
+            if audit['status']!='completed':
+                tokens.append('partial_diagnostics')
+            for token in tokens:
+                check(token in brief,token)
+            report=(o/'curation_report.md').read_text('utf-8')
+            sections=re.split('^## ',report,flags=re.M)[1:]
+            check(len(sections)==6,'six sections')
+            check('卡片 ID' in sections[1] and '改前/改后或拒因' in sections[1],'card tables')
+            check('同作候选或冲突' in sections[2],'candidates table')
+            check('边类型' in sections[3] and '未命中问题' in sections[3],'edge tables')
+            check(match_heading('## 1. 输入与权限','输入与权限',['Input & Permissions']),'zh numbered')
+            check(match_heading('## Input & Permissions','输入与权限',['Input & Permissions']),'en alias')
+            check(match_heading('## (2) 版本与重复','版本与重复'),'paren numbered')
+            meta={}
+            identifiers('Intro 10.1234/front\n## 1.2 References\n10.9999/late',meta)
+            check(meta.get('doi')=='10.1234/front',meta)
+            meta={}
+            identifiers('正文 10.1234/zh\n(5) 参考文献\n10.9999/late',meta)
+            check(meta.get('doi')=='10.1234/zh',meta)
+
+        def v2_all():
+            v2_bootstrap()
+            v2_skeleton()
+            v2_schema()
+            v2_fallback()
+            v2_limits()
+            v2_brief()
+        test('22 v2 bootstrap / skeleton guard / schema edges / fallback / limits / brief',v2_all)
     print('%d/%d PASS (%s)'%(passed,total,'stdlib-only' if mode else 'default'))
-    return int(passed!=total)
+    errors=[] if args.skip_compliance else compliance()
+    for item in errors:
+        print('COMPLIANCE_FAIL',item)
+    summary=dict(passed=passed,total=total,mode='stdlib-only' if mode else 'default',
+                 core_uid=core.get('uid'),core_sha256=core.get('sha256'),compliance_passed=not errors)
+    line=json.dumps(summary,ensure_ascii=False)
+    if args.max_chars>0 and len(line)>args.max_chars:
+        line=bounded_json(summary,args.max_chars)
+    print(line)
+    return int(passed!=total or bool(errors))
 
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--stdlib-only',action='store_true')
-    sys.exit(main(p.parse_args().stdlib_only))
+    p.add_argument('--strict-github',action='store_true')
+    p.add_argument('--skip-compliance',action='store_true')
+    p.add_argument('--compliance-only',action='store_true')
+    p.add_argument('--max-chars',type=int,default=3500)
+    args=p.parse_args()
+    if args.stdlib_only:
+        os.environ['S4_STDLIB_ONLY']='1'
+    if args.compliance_only:
+        errors=compliance()
+        for item in errors:
+            print('COMPLIANCE_FAIL',item)
+        print(json.dumps(dict(compliance_passed=not errors),ensure_ascii=False))
+        sys.exit(int(bool(errors)))
+    if args.strict_github:
+        errors=strict_github()
+        for item in errors:
+            print('GITHUB_FAIL',item)
+        print(json.dumps(dict(strict_github_passed=not errors),ensure_ascii=False))
+        sys.exit(int(bool(errors)))
+    sys.exit(main(args.stdlib_only,args))

@@ -45,6 +45,74 @@ def dump(obj):
     return json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
 
 
+PLACEHOLDER_RE = re.compile(
+    r"^\s*(?i:todo|tbd|placeholder|pending|example|n/?a|none|待填|待补充|待完善|占位符|样例|示例)\s*$"
+    r"|\b(?:TODO|TBD|(?i:placeholder))\b|待填|这里填写|请填写|请替换|\[Sxx:Pyy\]")
+
+
+def has_placeholder(value):
+    if isinstance(value, str):
+        return bool(PLACEHOLDER_RE.search(value))
+    if isinstance(value, list):
+        return any(has_placeholder(item) for item in value)
+    if isinstance(value, dict):
+        return any(has_placeholder(item) for key, item in value.items() if not str(key).startswith('_'))
+    return False
+
+
+def bounded_json(obj, max_chars=3500, trim_list_keys=()):
+    text = dump(obj)
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    trimmed = json.loads(text)
+    if isinstance(trimmed, dict):
+        trimmed['truncated'] = True
+
+    def lists(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(value, list):
+                    yield key, value
+                yield from lists(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from lists(value)
+
+    def strings(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(value, str):
+                    yield node, key
+                else:
+                    yield from strings(value)
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                if isinstance(value, str):
+                    yield node, index
+                else:
+                    yield from strings(value)
+
+    if isinstance(trimmed, list):
+        while trimmed and len(dump(trimmed)) > max_chars:
+            del trimmed[len(trimmed) // 2:]
+    for key, value in lists(trimmed):
+        if key in trim_list_keys:
+            while value and len(dump(trimmed)) > max_chars:
+                del value[len(value) // 2:]
+    while len(dump(trimmed)) > max_chars:
+        candidates = [(len(holder[key]), holder, key) for holder, key in strings(trimmed)]
+        if not candidates:
+            break
+        length, holder, key = max(candidates)
+        if length <= 8:
+            break
+        holder[key] = holder[key][:length // 2]
+    if len(dump(trimmed)) > max_chars:
+        trimmed = {'truncated': True, 'note': 'summary exceeded max_chars; read the work files'} \
+            if isinstance(trimmed, dict) else []
+    return dump(trimmed)
+
+
 def load(path):
     return json.loads(Path(path).read_text('utf-8-sig'))
 
@@ -177,7 +245,8 @@ def mark(kind, quote='', comment='', color=None, tags=None, confidence='high', *
 
 
 def identifiers(text, meta):
-    front = re.split(r'(?im)(?:^|\f)\s*(?:\d+\.?\s*)?(?:references\b|参考文献|bibliography\b)', text)[0]
+    front = re.split(r'(?im)(?:^|\f)\s*(?:#{1,6}\s*)?(?:\d+(?:\.\d+)*\.?\s*|[（(]?\d+[）)]\s*)?'
+                     r'(?:references\b|参考文献|bibliography\b|works\s+cited\b|literature\s+cited\b|引用文献)', text)[0]
     for field, pattern in [('doi', r'\b(10\.\d{4,9}/[-._;()/:A-Z0-9]+)'),
                            ('arxiv', r'\barxiv\s*:?\s*(\d{4}\.\d{4,5}(?:v\d+)?|[a-z.-]+/\d{7}(?:v\d+)?)')]:
         hit = re.search(pattern, front, re.I)
@@ -429,6 +498,7 @@ def supplement_pdf(data,path,pages,marks,issues,has_content):
 
 
 def parse_pdf(data, path, stdlib):
+    stdlib = bool(stdlib) or os.environ.get('S4_STDLIB_ONLY') == '1'
     if b'%PDF-' not in data[:1024] or b'%%EOF' not in data[-2048:]:
         raise ValueError('truncated_pdf')
     if re.search(rb'/Encrypt\s+(?:\d+\s+\d+\s+R\b|<<)',data):

@@ -60,6 +60,89 @@ def classify(q):
     return 'all'
 
 
+def strip_guides(obj):
+    if isinstance(obj,dict):
+        return {k:strip_guides(v) for k,v in obj.items() if not str(k).startswith('_')}
+    if isinstance(obj,list):
+        return [strip_guides(x) for x in obj]
+    return obj
+
+
+def validate_requests(items):
+    for item in items:
+        if not isinstance(item,dict):
+            raise ValueError('each question must be an object with id/question/kind/filters')
+        text = item.get('query') or item.get('question') or ''
+        kind = item.get('kind') or ''
+        nested = item.get('filters') if isinstance(item.get('filters'),dict) else {}
+        values = [text,kind]+[item.get(k) for k in FIELDS]+list(nested.values())
+        filled = [v for v in values if v not in (None,'',[],{})]
+        if not any(isinstance(v,str) and v.strip() or not isinstance(v,str) for v in filled):
+            raise ValueError('question %r has no query, kind or filters' % item.get('id'))
+        if has_placeholder(values):
+            raise ValueError('placeholder text in question %r' % item.get('id'))
+
+
+def load_requests(path):
+    obj = strip_guides(load(path))
+    if isinstance(obj,dict):
+        inner = obj.get('questions')
+        items = inner if isinstance(inner,list) else [obj]
+    elif isinstance(obj,list):
+        items = obj
+    else:
+        raise ValueError('questions file must be an object or array')
+    validate_requests(items)
+    reqs = questions(obj)
+    if not reqs:
+        raise ValueError('no usable questions found in '+str(path))
+    return reqs
+
+
+def slim_answers(answers, max_chars):
+    text = dump(answers)
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    slim = []
+    for answer in answers:
+        item = {k:v for k,v in answer.items() if k not in ('request',)}
+        hits = []
+        for hit in answer.get('hits',[]):
+            trimmed = {k:v for k,v in hit.items() if k not in ('evidence','metadata','aliases')}
+            if isinstance(trimmed.get('snippet'),str) and len(trimmed['snippet'])>120:
+                trimmed['snippet'] = trimmed['snippet'][:120]
+            hits.append(trimmed)
+        item['hits'] = hits
+        diag = answer.get('retrieval_diagnostics')
+        if isinstance(diag,dict):
+            item['retrieval_diagnostics'] = {k:diag[k] for k in ('candidates','total','truncated') if k in diag}
+        slim.append(item)
+    if len(dump(slim)) <= max_chars:
+        return dump(slim)
+    for item in slim:
+        while item['hits'] and len(dump(slim)) > max_chars:
+            item['hits'] = item['hits'][:max(1,len(item['hits'])//2)]
+            item['hits_truncated'] = True
+    return bounded_json(slim,max_chars)
+
+
+def summarize(answers, offset, max_chars, queries_file):
+    items = []
+    for answer in answers[offset:offset+20]:
+        hit = next(iter(answer.get('hits',[])),{})
+        anchor = {k:v for k,v in (hit.get('anchor') or {}).items()
+                  if k in ('page','line','paragraph','record','offset','selector','citekey','native_id')}
+        items.append(dict(id=answer.get('id'),query=answer.get('query'),kind=answer.get('kind'),
+                          status=answer.get('status'),
+                          total_hits=answer.get('retrieval_diagnostics',{}).get('total',0),
+                          top_hit=dict(id=hit.get('id'),source=hit.get('source'),anchor=anchor,
+                                       snippet=(hit.get('snippet') or '')[:120]) if hit else None,
+                          suggested_relaxations=answer.get('suggested_relaxations',[])[:2]))
+    payload = dict(queries_file=str(queries_file),total=len(answers),offset=offset,answers=items,
+                   truncated=offset+len(items)<len(answers))
+    return bounded_json(payload,max_chars,trim_list_keys=('answers',))
+
+
 def field_text(value):
     if isinstance(value,dict):
         value = list(value.values())
@@ -198,15 +281,36 @@ if __name__=='__main__':
     p.add_argument('--query','-q')
     p.add_argument('--kind')
     p.add_argument('--case',type=Path)
+    p.add_argument('--questions',type=Path)
     p.add_argument('--limit',type=int,default=20)
     p.add_argument('--save',action='store_true')
+    p.add_argument('--summary',action='store_true')
+    p.add_argument('--max-chars',type=int,default=3500)
+    p.add_argument('--offset',type=int,default=0)
     for f in FIELDS:
         p.add_argument('--'+f)
     args = p.parse_args()
     if args.limit<1:
         p.error('limit must be positive')
     single = args.query is not None or args.kind or any(getattr(args,f) for f in FIELDS)
-    reqs = [dict(query=args.query or '',kind=args.kind,**{f:getattr(args,f) for f in FIELDS})] if single else (
-        questions(load(args.case)) if args.case else None)
-    answers = run(args.work,reqs,args.limit,not single or args.save)
-    print(dump(answers))
+    try:
+        if args.questions is not None:
+            reqs = load_requests(args.questions)
+        elif single:
+            reqs = [dict(query=args.query or '',kind=args.kind,**{f:getattr(args,f) for f in FIELDS})]
+        elif args.case:
+            raw = load(args.case)
+            reqs = load_requests(args.case) if isinstance(raw,dict) and any(
+                str(k).startswith('_') for k in raw) else questions(raw)
+        else:
+            reqs = None
+        answers = run(args.work,reqs,args.limit,not single or args.save or args.questions is not None)
+    except (ValueError,OSError) as exc:
+        print(bounded_json(dict(error=str(exc)[:240],
+                                schema_hint={'id':'Q1','question':'...','kind':'all|duplicates|versions|conflicts|exceptions|cards|annotations','filters':{}}),
+                           args.max_chars))
+        sys.exit(2)
+    if args.summary:
+        print(summarize(answers,args.offset,args.max_chars,args.work/'queries.json'))
+    else:
+        print(slim_answers(answers,args.max_chars))

@@ -228,9 +228,15 @@ if __name__=='__main__':
     p.add_argument('--rollback',action='store_true')
     p.add_argument('--verify',action='store_true')
     p.add_argument('--no-copy',action='store_true')
+    p.add_argument('--max-chars',type=int,default=3500)
+    p.add_argument('--summary',action='store_true')
     a = p.parse_args()
     if a.verify and not a.rollback:
         p.error('--verify requires --rollback')
     r = rollback(a.output,a.verify) if a.rollback else materialize(a.work,a.output,a.no_copy)
-    print(dump(r))
+    payload = r
+    if a.summary and len(r.get('failures',[]))>10:
+        payload = {**r,'failures':r['failures'][:10],'failures_truncated':True,
+                   'total_failures':len(r['failures']),'audit_log':'_audit/operations.jsonl'}
+    print(bounded_json(payload,a.max_chars,trim_list_keys=('failures',)))
     sys.exit(1 if r['failures'] or a.verify and not r['verified'] else 0)

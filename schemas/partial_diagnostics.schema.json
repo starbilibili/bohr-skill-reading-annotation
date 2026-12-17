@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "partial_diagnostics.schema.json",
+  "title": "Partial diagnostics and bootstrap state",
+  "description": "Structure of $W/partial_diagnostics.json written by validate_and_pack.py (checkpoint, pack, fallback) and scan_and_extract.py --bootstrap; $W/scan_bootstrap.json carries the bootstrap subset (stage, input, case_id, case_json_status, task_md_status, input_readable, top_entries, blocking_issues, advisory_issues, timestamp_utc, version).",
+  "type": "object",
+  "required": ["stage", "internal_status", "blocking_issues", "advisory_issues", "next_actions"],
+  "properties": {
+    "case_id": {"type": ["string", "null"], "description": "Original case identifier even when the strict result contract omits it."},
+    "stage": {"enum": ["bootstrap", "checkpoint", "pack", "fallback"]},
+    "internal_status": {"enum": ["completed", "partial"], "description": "Internal status; never mapped to completed synonyms by the contract projection."},
+    "contract_status": {"enum": ["ok", "errors", "unknown"]},
+    "strict_additional_properties": {"type": "boolean"},
+    "omitted_fields_due_to_strict": {
+      "type": "array",
+      "items": {"enum": ["case_id", "status"]},
+      "description": "Fields the closed whitelist contract omits from result.json; full values stay in _audit/validation.json and this file."
+    },
+    "result_keys": {"type": "array", "items": {"type": "string"}},
+    "counts": {"type": "object", "description": "files/directories/annotations/cards/duplicates/versions/edges/suppressed_overlinks_count/queries/unresolved/issues."},
+    "blocking_issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "item": {"type": "string"},
+          "status": {"type": "string"},
+          "reason": {"type": ["string", "array", "null"]}
+        }
+      }
+    },
+    "advisory_issues": {"type": "array", "items": {"type": "object"}},
+    "unresolved_contract_fields": {"type": "array", "items": {"type": "string"}},
+    "gates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["gate", "name", "passed", "errors"],
+        "properties": {
+          "gate": {"type": "integer", "minimum": 1, "maximum": 6},
+          "name": {"enum": ["inventory_and_hashes", "annotation_provenance", "grounded_cards", "graph_integrity", "artifacts_and_queries", "output_contract"]},
+          "passed": {"type": "boolean"},
+          "errors": {"type": "array"}
+        }
+      }
+    },
+    "rollback_status": {"type": "string", "description": "verified / blocked / rolled_back_unverified / 未演练 / 日志不可读."},
+    "next_actions": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+  },
+  "additionalProperties": true
+}
