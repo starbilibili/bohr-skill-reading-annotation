@@ -52,7 +52,9 @@ def emit_card_skeleton(work, annotations):
 
 def emit_question_skeleton(work, case_data):
     items = []
-    raw = (case_data or {}).get('questions') or []
+    raw = (case_data or {}).get('questions')
+    if isinstance(raw,dict):
+        raw = raw.get('items') or raw.get('questions') or raw.get('queries') or []
     if isinstance(raw,list):
         for number,item in enumerate(raw,1):
             if isinstance(item,str):
@@ -284,18 +286,40 @@ if __name__=='__main__':
             if compact_case:
                 base_i['case'] = case_obj
             else:
-                base_i['case_summary'] = dict(
-                    case_id=case_obj.get('case_id'),keys=sorted(case_obj.keys()),
-                    questions_count=len(case_obj.get('questions') or []),
-                    questions_sample=(case_obj.get('questions') or [])[:5],
+                q_raw = case_obj.get('questions')
+                if isinstance(q_raw,list):
+                    q_count = len(q_raw)
+                    q_sample = [x[:80] if isinstance(x,str) else
+                                {k:str(v)[:80] for k,v in x.items() if k in ('id','question','query','kind')}
+                                if isinstance(x,dict) else str(x)[:80] for x in q_raw[:5]]
+                elif isinstance(q_raw,dict):
+                    q_count = len(q_raw)
+                    q_sample = sorted(map(str,q_raw.keys()))[:5]
+                else:
+                    q_count = 1 if q_raw else 0
+                    q_sample = [str(q_raw)[:80]] if q_raw else []
+                csum = dict(
+                    case_id=str(case_obj.get('case_id') or '')[:60] or None,
+                    keys=sorted(map(str,case_obj.keys()))[:25],
+                    questions_count=q_count,
+                    questions_sample=q_sample,
                     has_output_contract=any(k in case_obj for k in (
                         'output_contract','contract','output_schema','result_schema','json_schema','schema')),
                     note='case.json exceeds single-turn budget; pass --case-offset 0 to page raw JSON')
+                cap = max(300,budget//2) if budget>0 else 10**9
+                if len(dump({'case_summary':csum}))>cap:
+                    csum['questions_sample'] = q_sample[:2]
+                    csum['keys'] = csum['keys'][:10]
+                if len(dump({'case_summary':csum}))>cap:
+                    csum.pop('questions_sample',None)
+                if len(dump({'case_summary':csum}))>cap:
+                    csum['keys'] = csum['keys'][:4]
+                base_i['case_summary'] = csum
             off = max(0,args.offset)
             base_i['task_offset'] = off
             base_i['task_total_chars'] = len(preview)
             avail = budget - len(dump({**base_i,'task_excerpt':'','next_offset':len(preview)})) - 20 if budget>0 else len(preview)
-            chunk = preview[off:off+min(1200,max(60,avail))]
+            chunk = preview[off:off+min(1200,max(60,avail))] if preview else ''
             while budget>0 and len(chunk)>1:
                 cand = {**base_i,'task_excerpt':chunk}
                 if off+len(chunk)<len(preview):

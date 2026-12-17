@@ -774,7 +774,9 @@ def main(mode,args):
             tie_out=bounded_json({'a':'X'*2500,'b':'Y'*2500},1000)
             check(len(tie_out)<=1000 and {'a','b'}<=set(json.loads(tie_out)),tie_out)
             big_in = base/'big_inspect'
-            big_case={'case_id':'huge','questions':['Q%d'%i for i in range(60)],
+            big_case={'case_id':'huge',
+                      'questions':{'description':'nested dict ' + 'Q'*120,
+                                   'items':[{'id':'Q%d'%i,'query':'evidence'} for i in range(15)]},
                       'output_contract':{'properties':{'p%d'%i:{'type':'string','description':'D'*120} for i in range(30)}}}
             write(big_in/'case.json',big_case)
             task_tail='END_TASK_SENTINEL_XYZ'
@@ -783,7 +785,7 @@ def main(mode,args):
             off=0
             for _ in range(25):
                 ins=ok_json(run_cli('scan_and_extract.py','--inspect-input','--input',big_in,'--offset',off,'--max-chars',1200))
-                check('case_summary' in ins,ins)
+                check('case_summary' in ins and isinstance(ins['case_summary']['questions_sample'],list),ins)
                 gathered.append(ins['task_excerpt'])
                 if 'next_offset' not in ins:
                     break
@@ -792,6 +794,12 @@ def main(mode,args):
             else:
                 check(False,'inspect-input did not terminate')
             check(task_tail in ''.join(gathered),'task.md tail missed across pagination')
+            big_list_in = base/'big_list_inspect'
+            write(big_list_in/'case.json',{'case_id':'biglist',
+                                            'questions':[{'id':'Q%d'%i,'query':'Z'*500,'extra':'W'*500} for i in range(10)]})
+            write(big_list_in/'task.md','A'*2500+' END_LIST_TASK\n')
+            lins=ok_json(run_cli('scan_and_extract.py','--inspect-input','--input',big_list_in,'--offset',0,'--max-chars',1000))
+            check('case_summary' in lins and len(lins['task_excerpt'])>0 and 'next_offset' in lins,lins)
             c_part=ok_json(run_cli('scan_and_extract.py','--inspect-input','--input',big_in,'--case-offset',0,'--max-chars',1200))
             check('case_chunk' in c_part and 'next_case_offset' in c_part,c_part)
             many_src,mw=base/'manyanns',base/'manyw'
