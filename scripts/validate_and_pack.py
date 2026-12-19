@@ -1,4 +1,5 @@
 """Check evidence and project the vault onto the supplied case contract (Draft 2020-12 + Card A)."""
+import copy
 from html import escape
 from _vault_common import *
 from materialize_and_rollback import LOG, active, safe, record
@@ -6,6 +7,7 @@ from harness_core.bounded_io import BRIEF_MAX_TOKENS, HARD_MAX_CHARS, estimate_t
 from harness_core.bootstrap_skeleton import has_placeholder_guard, overclaim_guard
 from harness_core.common_schema import (
     discover_output_contract,
+    property_specs,
     prune_closed,
     status_of,
     validate_against_contract,
@@ -35,6 +37,18 @@ ADVANCED_2020_KEYS = (
     "minProperties", "maxProperties", "const", "prefixItems", "contains", "uniqueItems",
     "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
 )
+RESULT_HARD_MAX_BYTES = 72000
+RESULT_COMPACT_TARGET_BYTES = 56000
+INDEX_SINGLE_FILE_MAX_BYTES = 20 * 1024 * 1024
+INDEX_TOTAL_MAX_BYTES = 50 * 1024 * 1024
+INDEX_MAX_FILES = 200
+HEAVY_EXTRA_KEYS = frozenset({
+    "documents", "files", "inventory", "manifest", "directories", "metadata",
+    "cards", "notes", "links", "edges", "versions", "version_relations",
+    "duplicates", "queries", "answers", "search_results", "evidence",
+    "exceptions", "failures", "conflicts", "aliases", "reconciliation",
+    "migrations", "permissions", "skipped", "provenance", "operations",
+})
 
 
 def unwrap_contract(contract):
@@ -357,18 +371,462 @@ def _status_for_schema(status, spec):
     return status
 
 
-def project(contract, base, extra, overrides):
+def _json_utf8_bytes(obj):
+    return len(json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+
+def _result_serialized_bytes(obj):
+    return max(_json_utf8_bytes(obj), len(dump(obj).encode("utf-8")))
+
+
+def _is_closed_contract(spec, root=None, _seen=None):
+    if isinstance(spec, bool):
+        return not spec
+    if not isinstance(spec, dict):
+        return False
+    _seen = frozenset() if _seen is None else _seen
+    if id(spec) in _seen:
+        return False
+    _seen = _seen | {id(spec)}
+    if root is not None and ("$ref" in spec or "allOf" in spec):
+        try:
+            spec = resolve_schema(spec, root)
+        except ValueError:
+            pass
+        if not isinstance(spec, dict):
+            return not spec if isinstance(spec, bool) else False
+    if spec.get("additionalProperties") is False or spec.get("unevaluatedProperties") is False:
+        return True
+    for key in ("oneOf", "anyOf"):
+        branches = spec.get(key)
+        if isinstance(branches, list) and branches and all(
+            _is_closed_contract(b, root or spec, _seen) for b in branches
+        ):
+            return True
+    if isinstance(spec.get("allOf"), list) and any(
+        _is_closed_contract(b, root or spec, _seen) for b in spec["allOf"]
+    ):
+        return True
+    return False
+
+
+def _validate_projected(candidate, json_schema, props, root):
+    errs = []
+    if isinstance(json_schema, dict) and json_schema:
+        if _has_advanced_schema(json_schema, json_schema):
+            try:
+                return validate_against_contract(candidate, json_schema, root_schema=json_schema)
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                return ["unresolved $ref: " + str(exc)]
+        c_props, c_req, c_strict = fields(json_schema)
+        for rk in c_req:
+            if rk not in candidate:
+                errs.append("unmapped required field: " + rk)
+        extra_spec = json_schema.get("additionalProperties")
+        for k, v in candidate.items():
+            if c_strict and k not in c_props:
+                errs.append(k + " unexpected")
+            elif k not in c_props and isinstance(extra_spec, dict):
+                errs.extend(problems(v, extra_spec, k, root or None))
+            if k in c_props:
+                errs.extend(problems(v, c_props[k], k, root or None))
+    else:
+        for k, sp in props.items():
+            if k in candidate:
+                errs.extend(problems(candidate[k], sp, k, root or None))
+    return errs
+
+
+def _resolved_prop_specs(key, props, json_schema, root):
+    specs = []
+    if isinstance(json_schema, dict) and json_schema:
+        try:
+            for sp in property_specs(json_schema, key):
+                if isinstance(sp, dict):
+                    specs.append(sp)
+        except Exception:
+            pass
+    if not specs and key in props:
+        sp = props[key]
+        if root and isinstance(sp, dict):
+            try:
+                sp = resolve_schema(sp, root)
+            except ValueError:
+                pass
+        if isinstance(sp, dict):
+            specs.append(sp)
+    return specs
+
+
+def _collect_constraints(specs, root=None):
+    min_items = 0
+    min_props = 0
+    min_length = 0
+    has_enum_or_const = False
+    has_pattern = False
+    item_specs = []
+    seen = set()
+
+    def walk(s):
+        nonlocal min_items, min_props, min_length, has_enum_or_const, has_pattern
+        if not isinstance(s, dict) or id(s) in seen:
+            return
+        seen.add(id(s))
+        if root and ("$ref" in s or "allOf" in s):
+            try:
+                s = resolve_schema(s, root)
+            except ValueError:
+                pass
+            if not isinstance(s, dict):
+                return
+        if isinstance(s.get("minItems"), int) and not isinstance(s.get("minItems"), bool):
+            min_items = max(min_items, s["minItems"])
+        if isinstance(s.get("minProperties"), int) and not isinstance(s.get("minProperties"), bool):
+            min_props = max(min_props, s["minProperties"])
+        if isinstance(s.get("minLength"), int) and not isinstance(s.get("minLength"), bool):
+            min_length = max(min_length, s["minLength"])
+        if "enum" in s or "const" in s or "format" in s:
+            has_enum_or_const = True
+        if "pattern" in s:
+            has_pattern = True
+        if isinstance(s.get("items"), dict):
+            item_specs.append(s["items"])
+        for sub in s.get("allOf") or []:
+            walk(sub)
+
+    for sp in specs:
+        walk(sp)
+    item_req = set()
+    for isp in item_specs:
+        _, ireq, _ = fields(isp, root)
+        item_req.update(ireq)
+    return dict(
+        min_items=min_items,
+        min_props=min_props,
+        min_length=min_length,
+        has_enum_or_const=has_enum_or_const,
+        has_pattern=has_pattern,
+        item_specs=item_specs,
+        item_req=item_req,
+    )
+
+
+def _trim_str(s, cap):
+    if not isinstance(s, str) or cap <= 0 or len(s) <= cap:
+        return s
+    if cap <= 3:
+        return s[:cap]
+    return s[:cap - 1] + "…"
+
+
+def _slim_anchor(anchor):
+    if not isinstance(anchor, dict):
+        return anchor
+    out = {}
+    for k in ("page", "paragraph", "line", "record", "offset", "selector", "native_id", "rect", "citekey", "target", "ocr_confidence"):
+        if k in anchor and anchor[k] is not None:
+            out[k] = anchor[k]
+    if "context" in anchor and isinstance(anchor["context"], str):
+        out["context"] = _trim_str(anchor["context"], 80)
+    return out
+
+
+def _slim_dict_strings(obj, cap, protect_keys=("case_id", "status", "sha256", "id", "path", "source", "type", "basis")):
+    if isinstance(obj, str):
+        return _trim_str(obj, cap)
+    if isinstance(obj, list):
+        return [_slim_dict_strings(x, cap, protect_keys) for x in obj]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in protect_keys and isinstance(v, str):
+                out[k] = v
+            else:
+                out[k] = _slim_dict_strings(v, cap, protect_keys)
+        return out
+    return obj
+
+
+def _slim_item(item, key, item_req, str_cap=160, hit_limit=3):
+    if not isinstance(item, dict):
+        return _trim_str(item, str_cap) if isinstance(item, str) else item
+    if key in ("documents", "files", "inventory", "manifest", "sources", "evidence"):
+        keep = {"path", "sha256", "status", "role"} | set(item_req)
+        out = {k: item[k] for k in keep if k in item}
+        if "metadata" in item and isinstance(item["metadata"], dict) and ("metadata" in item_req or str_cap >= 100):
+            meta = {mk: (_trim_str(mv, 80) if isinstance(mv, str) else mv)
+                    for mk, mv in item["metadata"].items() if mk in ("title", "author", "year", "doi", "citekey")}
+            if meta:
+                out["metadata"] = meta
+        return out
+    if key == "annotations":
+        keep = {"id", "type", "confidence", "source", "sha256"} | set(item_req)
+        out = {k: item[k] for k in keep if k in item}
+        if "anchor" in item:
+            out["anchor"] = _slim_anchor(item["anchor"])
+        for tk in ("quote", "comment"):
+            if tk in item and item[tk] is not None:
+                out[tk] = _trim_str(item[tk], str_cap) if isinstance(item[tk], str) else item[tk]
+        if "tags" in item and isinstance(item["tags"], list):
+            out["tags"] = item["tags"][:5]
+        return out
+    if key in ("note_cards", "cards", "notes"):
+        keep = {"id", "type", "basis", "status", "confidence", "annotation_id", "source", "sha256"} | set(item_req)
+        out = {k: item[k] for k in keep if k in item}
+        if "anchor" in item:
+            out["anchor"] = _slim_anchor(item["anchor"])
+        for tk in ("claim", "evidence"):
+            if tk in item and item[tk] is not None:
+                out[tk] = _trim_str(item[tk], str_cap) if isinstance(item[tk], str) else item[tk]
+        if "tags" in item and isinstance(item["tags"], list):
+            out["tags"] = item["tags"][:5]
+        return out
+    if key in ("retrieval_results", "queries", "answers", "search_results"):
+        keep = {"id", "kind", "status"} | set(item_req)
+        out = {k: item[k] for k in keep if k in item}
+        if "query" in item:
+            out["query"] = _trim_str(item["query"], str_cap) if isinstance(item["query"], str) else item["query"]
+        if isinstance(item.get("retrieval_diagnostics"), dict):
+            rd = item["retrieval_diagnostics"]
+            out["retrieval_diagnostics"] = {dk: rd[dk] for dk in ("candidates", "total", "truncated", "rejected") if dk in rd}
+        if isinstance(item.get("suggested_relaxations"), list):
+            out["suggested_relaxations"] = item["suggested_relaxations"][:2]
+        if isinstance(item.get("hits"), list):
+            slim_hits = []
+            for h in item["hits"][:hit_limit]:
+                if not isinstance(h, dict):
+                    slim_hits.append(h)
+                    continue
+                sh = {hk: h[hk] for hk in ("kind", "source", "id", "sha256", "score") if hk in h}
+                if "anchor" in h:
+                    sh["anchor"] = _slim_anchor(h["anchor"])
+                if "snippet" in h and isinstance(h["snippet"], str):
+                    sh["snippet"] = _trim_str(h["snippet"], min(str_cap, 120))
+                if isinstance(h.get("evidence"), dict):
+                    ev = h["evidence"]
+                    sh["evidence"] = {ek: (_trim_str(ev[ek], min(str_cap, 120)) if isinstance(ev[ek], str) else ev[ek])
+                                      for ek in ("id", "type", "claim", "quote", "comment", "status") if ek in ev}
+                slim_hits.append(sh)
+            out["hits"] = slim_hits
+        return out
+    # Generic dictionary item
+    out = {}
+    for k, v in item.items():
+        if k in ("records", "text") and k not in item_req:
+            continue
+        if k in item_req:
+            out[k] = v
+        elif isinstance(v, list):
+            out[k] = [_slim_dict_strings(x, min(str_cap, 120)) for x in v[:5]]
+        elif isinstance(v, str):
+            out[k] = _trim_str(v, str_cap)
+        else:
+            out[k] = v
+    return out
+
+
+def _slim_knowledge_graph(kg, k_limit, kg_specs, root, str_cap=140):
+    if not isinstance(kg, dict):
+        return kg
+    out = {}
+    for k in ("suppressed_overlinks_count", "overlay_sha256"):
+        if k in kg:
+            out[k] = kg[k]
+    kg_props = {}
+    for sp in kg_specs:
+        if isinstance(sp, dict) and isinstance(sp.get("properties"), dict):
+            kg_props.update(sp["properties"])
+    aliases = kg.get("aliases")
+    if isinstance(aliases, dict):
+        c = _collect_constraints([kg_props["aliases"]] if "aliases" in kg_props else [], root)
+        lim = max(k_limit, c["min_props"])
+        out["aliases"] = dict(sorted(aliases.items())[:lim]) if lim > 0 else {}
+    for subk in ("edges", "reconciliation", "review_overlay", "versions", "candidates", "unresolved"):
+        val = kg.get(subk)
+        if not isinstance(val, list):
+            continue
+        c = _collect_constraints([kg_props[subk]] if subk in kg_props else [], root)
+        lim = max(k_limit, c["min_items"])
+        sliced = []
+        for entry in val[:lim]:
+            if isinstance(entry, dict):
+                se = _slim_dict_strings(entry, str_cap)
+                if subk == "reconciliation" and isinstance(se.get("diff"), dict):
+                    se["diff"] = {dk: _slim_anchor(dv) if isinstance(dv, dict) else dv for dk, dv in se["diff"].items()}
+                sliced.append(se)
+            else:
+                sliced.append(entry)
+        out[subk] = sliced
+    for k, v in kg.items():
+        if k not in out:
+            out[k] = _slim_dict_strings(v, str_cap) if isinstance(v, (dict, list, str)) else v
+    return out
+
+
+def _compact_result_to_budget(result, json_schema, props, req_set, is_closed, root, baseline_errors, max_bytes=RESULT_HARD_MAX_BYTES, target_bytes=RESULT_COMPACT_TARGET_BYTES):
+    cur = copy.deepcopy(result)
+    base_err_set = set(baseline_errors)
+
+    def _ok(cand):
+        return set(_validate_projected(cand, json_schema, props, root)) <= base_err_set
+
+    if _result_serialized_bytes(cur) <= max_bytes:
+        return cur, False
+
+    constraints = {k: _collect_constraints(_resolved_prop_specs(k, props, json_schema, root), root) for k in cur}
+
+    # Stage 1: Drop optional heavy extra mirror keys if present
+    for k in sorted((k for k in cur if k in HEAVY_EXTRA_KEYS and k not in req_set),
+                    key=lambda x: _json_utf8_bytes(cur[x]), reverse=True):
+        trial = dict(cur)
+        trial.pop(k, None)
+        if _ok(trial):
+            cur = trial
+            if _result_serialized_bytes(cur) <= target_bytes:
+                break
+
+    # Stage 2 & 3: Progressive Top-K compaction across knowledge_graph and list fields
+    list_priority = [
+        "documents", "files", "inventory", "manifest", "directories", "metadata",
+        "cards", "notes", "links", "edges", "versions", "version_relations",
+        "queries", "answers", "search_results", "evidence", "permissions",
+        "annotations", "note_cards", "retrieval_results", "sources", "uncertainty", "artifacts",
+    ]
+    for k_limit, hit_lim, str_cap in (
+        (12, 3, 160),
+        (8, 2, 140),
+        (5, 2, 120),
+        (3, 1, 100),
+        (2, 1, 80),
+        (1, 1, 60),
+        (0, 1, 48),
+    ):
+        if _result_serialized_bytes(cur) <= target_bytes:
+            break
+        if isinstance(cur.get("knowledge_graph"), dict):
+            kg_specs = _resolved_prop_specs("knowledge_graph", props, json_schema, root)
+            trial = dict(cur)
+            trial["knowledge_graph"] = _slim_knowledge_graph(cur["knowledge_graph"], k_limit, kg_specs, root, str_cap=str_cap)
+            if _ok(trial):
+                cur = trial
+        if _result_serialized_bytes(cur) <= target_bytes:
+            break
+        other_lists = sorted(
+            [k for k, v in cur.items() if isinstance(v, list) and k not in list_priority],
+            key=lambda x: _json_utf8_bytes(cur[x]),
+            reverse=True,
+        )
+        for k in list_priority + other_lists:
+            val = cur.get(k)
+            if not isinstance(val, list):
+                continue
+            c = constraints.get(k) or _collect_constraints(_resolved_prop_specs(k, props, json_schema, root), root)
+            lim = max(k_limit, c["min_items"])
+            slimmed = [_slim_item(item, k, c["item_req"], str_cap=str_cap, hit_limit=hit_lim) for item in val[:lim]]
+            trial = dict(cur)
+            trial[k] = slimmed
+            if _ok(trial):
+                cur = trial
+            elif lim < len(val):
+                trial_raw = dict(cur)
+                trial_raw[k] = val[:lim]
+                if _ok(trial_raw):
+                    cur = trial_raw
+            if _result_serialized_bytes(cur) <= target_bytes:
+                break
+
+    # Stage 4: Drop non-required large fields if still over hard max_bytes
+    if _result_serialized_bytes(cur) > max_bytes:
+        drop_order = [
+            k for k in (
+                "artifacts", "uncertainty", "annotations", "retrieval_results",
+                "note_cards", "knowledge_graph", "sources", "changes",
+            ) if k in cur and k not in req_set
+        ]
+        rest = sorted(
+            [k for k in cur if k not in req_set and k not in ("case_id", "status", "summary") and k not in drop_order],
+            key=lambda x: _json_utf8_bytes(cur[x]),
+            reverse=True,
+        )
+        for k in rest + drop_order:
+            if _result_serialized_bytes(cur) <= max_bytes:
+                break
+            trial = dict(cur)
+            trial.pop(k, None)
+            if _ok(trial):
+                cur = trial
+
+    # Stage 5: Deep string/field trimming on remaining required fields if still over max_bytes
+    if _result_serialized_bytes(cur) > max_bytes:
+        for cap in (120, 64, 32, 16):
+            if _result_serialized_bytes(cur) <= max_bytes:
+                break
+            for k in sorted([k for k in cur if k not in ("case_id", "status", "summary")],
+                            key=lambda x: _json_utf8_bytes(cur[x]), reverse=True):
+                c = constraints.get(k) or _collect_constraints(_resolved_prop_specs(k, props, json_schema, root), root)
+                if c["has_enum_or_const"] or c["has_pattern"] or (c["min_length"] and c["min_length"] > cap):
+                    continue
+                val = cur[k]
+                trial = dict(cur)
+                if isinstance(val, list):
+                    trial[k] = [_slim_item(x, k, c["item_req"], str_cap=cap, hit_limit=1) for x in val]
+                elif isinstance(val, dict):
+                    trial[k] = _slim_dict_strings(val, cap)
+                elif isinstance(val, str):
+                    trial[k] = _trim_str(val, max(cap, c["min_length"]))
+                if _ok(trial):
+                    cur = trial
+
+    return cur, True
+
+
+def _attach_index_refs(result, wrote_full, json_schema, props, root, is_closed, max_bytes=RESULT_HARD_MAX_BYTES, baseline_errors=()):
+    if is_closed:
+        return result
+    refs = {
+        "compacted": True,
+        "index_dir": "_index",
+        "documents": "_index/documents.json",
+        "annotations": "_index/annotations.json",
+        "note_cards": "_index/note_cards.json",
+        "knowledge_graph": "_index/knowledge_graph.json",
+        "queries": "_index/queries.json",
+        "manifest": "_index/manifest.csv",
+        "bibliography": "_index/library.bib",
+    }
+    if wrote_full:
+        refs["result_full"] = "_index/result_full.json"
+    trial = dict(result)
+    trial["_index_refs"] = refs
+    base_err_set = set(baseline_errors)
+    if set(_validate_projected(trial, json_schema, props, root)) <= base_err_set and _result_serialized_bytes(trial) <= max_bytes:
+        return trial
+    return result
+
+
+def _project_impl(contract, base, extra, overrides, max_bytes=RESULT_HARD_MAX_BYTES):
     raw_root = unwrap_contract(contract)
     if raw_root is False:
-        return {}, ["contract prohibits output object (false schema)"]
+        return {}, ["contract prohibits output object (false schema)"], {
+            "full_result": {}, "did_compact": False, "omitted_extra": [],
+            "is_closed": True, "json_schema": False, "props": {}, "root": {},
+        }
     root = {} if raw_root is True else raw_root
     props, req, strict = fields(root)
+    is_closed = strict or _is_closed_contract(root)
+    req_set = set(req)
     available = {**base, **extra}
     result = {k: v for k, v in base.items() if not strict or k in props}
+    full_result = dict(result)
+    omitted_extra = []
     errors = []
     for key in props:
         if key in available:
-            result[key] = available[key]
+            full_result[key] = available[key]
+            if (not is_closed) and (key not in base) and (key in HEAVY_EXTRA_KEYS) and (key not in req_set):
+                omitted_extra.append(key)
+            else:
+                result[key] = available[key]
     for key, spec in props.items():
         try:
             rspec = resolve_schema(spec, root) if root else spec
@@ -377,16 +835,26 @@ def project(contract, base, extra, overrides):
             rspec = spec
         if key not in result and isinstance(rspec, dict) and (rspec.get("nullable") is True or
                 isinstance(rspec.get("type"), list) and "null" in rspec["type"]):
-            result[key] = None
+            if (not is_closed) and (key not in base) and (key in HEAVY_EXTRA_KEYS) and (key not in req_set):
+                pass
+            else:
+                result[key] = None
+            full_result.setdefault(key, None)
     try:
         sum_spec = resolve_schema(props.get("summary"), root) if root else props.get("summary")
     except ValueError as exc:
         errors.append("summary " + str(exc))
         sum_spec = props.get("summary")
     if typ(sum_spec) == "string" and "summary" in result and isinstance(base.get("summary"), dict):
-        result["summary"] = "，".join(str(k) + "=" + str(v) for k, v in base["summary"].items())
+        coerced = "，".join(str(k) + "=" + str(v) for k, v in base["summary"].items())
+        result["summary"] = coerced
+        if "summary" in full_result:
+            full_result["summary"] = coerced
     if typ(sum_spec) == "array" and "summary" in result and isinstance(base.get("summary"), dict):
-        result["summary"] = [base["summary"]]
+        coerced = [base["summary"]]
+        result["summary"] = coerced
+        if "summary" in full_result:
+            full_result["summary"] = coerced
     for key, val in overrides.items():
         if strict and key not in props:
             errors.append("projection field excluded: " + key)
@@ -404,10 +872,12 @@ def project(contract, base, extra, overrides):
             errors.append("protected field: " + key)
             continue
         result[key] = val
+        full_result[key] = val
     for key in req:
         if key not in result:
             errors.append("unmapped required field: " + key)
             result[key] = None
+            full_result[key] = None
     if strict and "case_id" not in props and not any(k in root for k in ("oneOf", "anyOf")):
         errors.append("strict contract omits required case_id")
     status = result.get("status")
@@ -419,34 +889,86 @@ def project(contract, base, extra, overrides):
         mapped = _status_for_schema(status, spec)
         if mapped != status:
             result["status"] = mapped
+            if "status" in full_result:
+                full_result["status"] = mapped
     json_schema = _to_json_schema(contract)
     if isinstance(json_schema, dict) and json_schema:
         try:
             result = prune_closed(result, json_schema, json_schema)
+            full_result = prune_closed(full_result, json_schema, json_schema)
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             errors.append("schema_prune_failed: " + str(exc))
-        if _has_advanced_schema(json_schema, json_schema):
-            try:
-                adv_errs = validate_against_contract(result, json_schema, root_schema=json_schema)
-                for e in adv_errs:
-                    if e not in errors:
-                        errors.append(e)
-            except (KeyError, IndexError, TypeError, ValueError) as exc:
-                errors.append("unresolved $ref: " + str(exc))
-        else:
-            for k, sp in props.items():
-                if k in result:
-                    for e in problems(result[k], sp, k, root or None):
-                        if e not in errors:
-                            errors.append(e)
-    else:
-        for k, sp in props.items():
-            if k in result:
-                for e in problems(result[k], sp, k, root or None):
-                    if e not in errors:
-                        errors.append(e)
+    proj_errs = _validate_projected(result, json_schema, props, root)
+    if proj_errs and omitted_extra:
+        restored = []
+        for okey in omitted_extra:
+            cand = dict(result)
+            cand[okey] = available[okey]
+            cand_errs = _validate_projected(cand, json_schema, props, root)
+            if len(cand_errs) < len(proj_errs):
+                result = cand
+                proj_errs = cand_errs
+                restored.append(okey)
+        if restored:
+            omitted_extra = [k for k in omitted_extra if k not in restored]
+    for e in proj_errs:
+        if e not in errors:
+            errors.append(e)
+
+    did_compact = False
+    if max_bytes > 0 and _result_serialized_bytes(result) > max_bytes:
+        result, did_compact = _compact_result_to_budget(
+            result, json_schema, props, req_set, is_closed, root, errors, max_bytes=max_bytes
+        )
+    meta = {
+        "full_result": full_result,
+        "did_compact": did_compact,
+        "omitted_extra": omitted_extra,
+        "is_closed": is_closed,
+        "json_schema": json_schema,
+        "props": props,
+        "root": root,
+    }
+    return result, errors, meta
+
+
+def project(contract, base, extra, overrides):
+    result, errors, _ = _project_impl(contract, base, extra, overrides)
     return result, errors
 
+
+def _can_write_index_file(out, rel, payload_bytes):
+    if payload_bytes > INDEX_SINGLE_FILE_MAX_BYTES:
+        return False
+    idx_dir = safe(out, "_index")
+    existing = [p for p in idx_dir.rglob("*") if p.is_file()] if idx_dir.is_dir() else []
+    target = safe(out, rel)
+    others = [p for p in existing if p.resolve() != target.resolve()]
+    if len(others) + 1 > INDEX_MAX_FILES:
+        return False
+    if sum(p.stat().st_size for p in others) + payload_bytes > INDEX_TOTAL_MAX_BYTES:
+        return False
+    return True
+
+
+def _maybe_write_result_full(out, run_id, full_result):
+    rel = "_index/result_full.json"
+    path = safe(out, rel)
+    raw_text = dump(full_result)
+    raw_bytes = len(raw_text.encode("utf-8"))
+    if not _can_write_index_file(out, rel, raw_bytes):
+        return False
+    old = active(out).get(rel)
+    if path.exists() and not (old and hashfile(path) == old["sha256"]):
+        return False
+    idx_dir = safe(out, "_index")
+    if not idx_dir.exists():
+        idx_dir.mkdir(parents=True, exist_ok=True)
+        if "_index" not in active(out):
+            record(out, action="mkdir", path="_index", run_id=run_id)
+    write(path, raw_text)
+    record(out, action="create", path=rel, source="generated", run_id=run_id, sha256=hashfile(path))
+    return True
 
 def gates(scan, v, work, out, queries, mat):
     docs = {r["path"]: r for r in v["documents"]}
@@ -684,7 +1206,7 @@ def diagnostics_payload(audit, contract, result, out, stage, blocking=(), adviso
 
 def contract_sources(scan, v, answers, issues, status, artifacts, stats, early):
     graph = v["knowledge_graph"]
-    docs = v["documents"]
+    docs = [{k: val for k, val in d.items() if k != "records"} for d in v["documents"]]
     case = scan["case"]
     cid = case.get("case_id", case.get("id"))
     evidence = [dict(path=d["path"], sha256=d["sha256"], status=d["status"]) for d in docs]
@@ -762,7 +1284,21 @@ def pack_fallback(work, out, overrides=None, bootstrap_state=None, reason=None):
     artifacts = sorted(set([e for e, x in active(out).items() if x["action"] == "create"] +
                            ["_audit/validation.json", "curation_report.md", "final_reply_brief.md", "gate_report.json"]))
     base, extra = contract_sources(scan, v, answers, issues, "partial", artifacts, stats, early=False)
-    result, errors = project(contract, base, extra, overrides or {})
+    result, errors, proj_meta = _project_impl(contract, base, extra, overrides or {})
+    wrote_full = False
+    if proj_meta["did_compact"] or _result_serialized_bytes(proj_meta["full_result"]) > RESULT_HARD_MAX_BYTES:
+        wrote_full = _maybe_write_result_full(out, scan["run_id"], proj_meta["full_result"])
+    if proj_meta["did_compact"] or proj_meta["omitted_extra"]:
+        result = _attach_index_refs(
+            result, wrote_full, proj_meta["json_schema"], proj_meta["props"],
+            proj_meta["root"], proj_meta["is_closed"], baseline_errors=errors,
+        )
+    if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
+        result, _ = _compact_result_to_budget(
+            result, proj_meta["json_schema"], proj_meta["props"],
+            set(fields(proj_meta["root"])[1]), proj_meta["is_closed"],
+            proj_meta["root"], errors, max_bytes=RESULT_HARD_MAX_BYTES,
+        )
     checks[5]["errors"] = errors or ["fallback: 契约投影已落盘，完整门禁未执行"]
     props, req, strict = fields(contract)
     stage = "bootstrap" if bootstrap_state else "fallback"
@@ -772,6 +1308,8 @@ def pack_fallback(work, out, overrides=None, bootstrap_state=None, reason=None):
                  result_keys=sorted(result), strict_omitted=strict and "status" not in props)
     write(safe(out, "_audit/validation.json"), audit)
     write_gate_reports(work, out, audit)
+    if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
+        raise ValueError("result.json exceeds " + str(RESULT_HARD_MAX_BYTES) + " bytes: " + str(_result_serialized_bytes(result)))
     write(safe(out, "result.json"), result)
     write(safe(out, "curation_report.md"), render_report(scan, v, answers, audit, artifacts))
     write(safe(out, "final_reply_brief.md"), make_brief(audit, scan, v, answers, out))
@@ -981,7 +1519,7 @@ def pack(work, out, overrides=None, early=False):
             checks[4]["passed"] = False
             checks[4]["errors"].append("unmanaged or changed queries preserved")
             base["status"] = status = "partial"
-    result, errors = project(contract, base, extra, overrides or {})
+    result, errors, proj_meta = _project_impl(contract, base, extra, overrides or {})
     if overrides:
         if has_placeholder_guard(overrides) or has_placeholder(overrides):
             errors.append("placeholder_in_projection")
@@ -990,8 +1528,25 @@ def pack(work, out, overrides=None, early=False):
             errors.append("overclaim_in_projection: " + ", ".join(oc[:3]))
     if errors and status != "partial":
         base["status"] = status = "partial"
-        result, final_errors = project(contract, base, extra, overrides or {})
+        result, final_errors, proj_meta = _project_impl(contract, base, extra, overrides or {})
         errors.extend(e for e in final_errors if e not in errors)
+    wrote_full = False
+    need_full = proj_meta["did_compact"] or _result_serialized_bytes(proj_meta["full_result"]) > RESULT_HARD_MAX_BYTES or (
+        not early and bool(proj_meta["omitted_extra"])
+    )
+    if need_full:
+        wrote_full = _maybe_write_result_full(out, scan["run_id"], proj_meta["full_result"])
+    if proj_meta["did_compact"] or proj_meta["omitted_extra"]:
+        result = _attach_index_refs(
+            result, wrote_full, proj_meta["json_schema"], proj_meta["props"],
+            proj_meta["root"], proj_meta["is_closed"], baseline_errors=errors,
+        )
+    if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
+        result, _ = _compact_result_to_budget(
+            result, proj_meta["json_schema"], proj_meta["props"],
+            set(fields(proj_meta["root"])[1]), proj_meta["is_closed"],
+            proj_meta["root"], errors, max_bytes=RESULT_HARD_MAX_BYTES,
+        )
     if not early:
         checks.append(dict(gate=6, name="output_contract", passed=not errors, errors=errors))
     props, req, strict = fields(contract)
@@ -1017,12 +1572,28 @@ def pack(work, out, overrides=None, early=False):
             checks[-1]["errors"].append("report_number_mismatch")
         audit["status"] = audit["internal_status"] = status = "partial"
         base["status"] = "partial"
-        result, _ = project(contract, base, extra, overrides or {})
+        result, _, proj_meta = _project_impl(contract, base, extra, overrides or {})
+        if need_full or proj_meta["did_compact"] or _result_serialized_bytes(proj_meta["full_result"]) > RESULT_HARD_MAX_BYTES:
+            wrote_full = _maybe_write_result_full(out, scan["run_id"], proj_meta["full_result"])
+        if proj_meta["did_compact"] or proj_meta["omitted_extra"]:
+            result = _attach_index_refs(
+                result, wrote_full, proj_meta["json_schema"], proj_meta["props"],
+                proj_meta["root"], proj_meta["is_closed"], baseline_errors=errors,
+            )
+        if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
+            result, _ = _compact_result_to_budget(
+                result, proj_meta["json_schema"], proj_meta["props"],
+                set(fields(proj_meta["root"])[1]), proj_meta["is_closed"],
+                proj_meta["root"], errors, max_bytes=RESULT_HARD_MAX_BYTES,
+            )
+        audit["result_keys"] = sorted(result)
         report = render_report(scan, v, answers, audit, artifacts)
 
     write(safe(out, "_audit/validation.json"), audit)
     write_gate_reports(work, out, audit)
     write(safe(out, "curation_report.md"), report)
+    if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
+        raise ValueError("result.json exceeds " + str(RESULT_HARD_MAX_BYTES) + " bytes: " + str(_result_serialized_bytes(result)))
     write(safe(out, "result.json"), result)
     write(safe(out, "final_reply_brief.md"), make_brief(audit, scan, v, answers, out))
     blocking_issues = [i for i in issues if is_blocking(i)]
