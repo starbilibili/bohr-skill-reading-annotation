@@ -17,13 +17,13 @@ printf '%s\n' '{"case_id":"demo","questions":[{"id":"Q1","query":"交叉验证"}
 printf '%s\n' '第2页 ==采用交叉验证== #方法' > "$I/test_v1.md"
 printf '%s\n' '附记' '第5页 ==采用交叉验证== #方法' > "$I/test_v2.md"
 cp "$I/test_v1.md" "$I/alias.md"
-python3 -B "$S/scripts/scan_and_extract.py" --bootstrap --input "$I" --work "$W" --output "$O" --summary --max-chars 3500
-python3 -B "$S/scripts/scan_and_extract.py" --input "$I" --work "$W" --emit-skeleton --stdlib-only --summary --max-chars 3500
-python3 -B "$S/scripts/validate_and_pack.py" --work "$W" --output "$O" --checkpoint --max-chars 3500
-python3 -B "$S/scripts/build_knowledge_graph.py" --work "$W" --summary --max-chars 3500
-python3 -B "$S/scripts/materialize_and_rollback.py" --work "$W" --output "$O" --max-chars 3500 > "$W/materialize.json"
-python3 -B "$S/scripts/query_vault.py" --work "$W" --summary --max-chars 3500
-python3 -B "$S/scripts/validate_and_pack.py" --work "$W" --output "$O" --summary --max-chars 3500 > "$W/pack_summary.json"
+python3 -B "$S/scripts/scan_and_extract.py" --bootstrap --input "$I" --work "$W" --output "$O" --summary --max-chars 3200
+python3 -B "$S/scripts/scan_and_extract.py" --input "$I" --work "$W" --emit-skeleton --stdlib-only --summary --max-chars 3200
+python3 -B "$S/scripts/validate_and_pack.py" --work "$W" --output "$O" --checkpoint --max-chars 3200
+python3 -B "$S/scripts/build_knowledge_graph.py" --work "$W" --summary --max-chars 3200
+python3 -B "$S/scripts/materialize_and_rollback.py" --work "$W" --output "$O" --max-chars 3200 > "$W/materialize.json"
+python3 -B "$S/scripts/query_vault.py" --work "$W" --summary --max-chars 3200
+python3 -B "$S/scripts/validate_and_pack.py" --work "$W" --output "$O" --summary --max-chars 3200 > "$W/pack_summary.json"
 head -c 1200 "$O/final_reply_brief.md"
 python3 -B - "$O" <<'PY'
 import json, sys
@@ -51,9 +51,9 @@ export PYTHONDONTWRITEBYTECODE=1
 S="${SKILL_DIR:-$(pwd)}"
 [ -d "$S/scripts" ] || { echo "Invalid SKILL_DIR: $S" >&2; exit 2; }
 R="$D/rehearsal"
-python3 -B "$S/scripts/materialize_and_rollback.py" --work "$W" --output "$R" --max-chars 3500
-python3 -B "$S/scripts/materialize_and_rollback.py" --output "$R" --rollback --verify --max-chars 3500
+python3 -B "$S/scripts/materialize_and_rollback.py" --work "$W" --output "$R" --max-chars 3200
+python3 -B "$S/scripts/materialize_and_rollback.py" --output "$R" --rollback --verify --max-chars 3200
 test ! -e "$R/library"
-test -f "$R/_audit/operations.jsonl"
+test -f "$R/_audit/operations.json"
 test -f "$O/result.json"
 ```

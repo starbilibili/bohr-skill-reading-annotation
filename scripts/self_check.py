@@ -71,6 +71,17 @@ def check(condition,message):
         raise AssertionError(message)
 
 
+HARNESS_CORE_SHA256 = {
+    "__init__.py": "90ea97620f298bf416a792dee6eaeaaf919340cdd73013fc4abb905eaa049290",
+    "bootstrap_skeleton.py": "b777eaa189699fbe677c0496f7d315021f1527df064d398a6744f1993492cd9c",
+    "bounded_io.py": "7af7984494955290464b05e551c456286e09875888523e54d1285b94d19c6b52",
+    "common_schema.py": "cba8bc947aaa68f85d9338d211602df5c7a0352501376828ebbab35e52df0620",
+    "error_accumulator.py": "09f940d2bcde278ad8289bea6074b2e3be6fb4ed36355339e175dfc1a4574ba3",
+    "skill_runner.py": "ea0f8f94622b53908298d5887a247fa1d1a4cc2581146f1719b381995b98de86",
+}
+ALLOWED_EXTS = {".md", ".py", ".json", ".yaml", ".yml", ".csv", ".bib", ".txt", ".tex"}
+
+
 def compliance():
     errors=[]
     files=sorted(p for p in ROOT.rglob('*') if p.is_file())
@@ -86,6 +97,8 @@ def compliance():
             errors.append('symlink: '+rel)
         if '__pycache__' in path.parts or '.DS_Store' in path.parts or path.suffix=='.pyc':
             errors.append('cache or junk: '+rel)
+        if path.name != 'LICENSE' and path.suffix.lower() not in ALLOWED_EXTS:
+            errors.append('disallowed extension: '+rel)
         size=path.stat().st_size
         total+=size
         if size>500*1024:
@@ -120,7 +133,9 @@ def compliance():
         desc=re.search(r'(?m)^description: "(.*)"$',front[1])
         if not desc or ': ' in desc[1] or '"' in desc[1] or len(desc[1])>1024:
             errors.append('description scalar invalid')
-    for bad in (r'(?m)^\s*cd\s',r'(?m)^\s*set -e',r'(?m)^\s*cat\s',r'\b16384\b'):
+    if len(skill.encode('utf-8')) > 6800 or len(skill.splitlines()) > 200:
+        errors.append('SKILL.md budget exceeded: %dB/%dL' % (len(skill.encode('utf-8')), len(skill.splitlines())))
+    for bad in (r'(?m)^\s*cd\s',r'(?m)^\s*set -e',r'(?m)^\s*cat\s',r'\b16384\b',r'\b3500\b'):
         if re.search(bad,skill):
             errors.append('forbidden command in SKILL.md: '+bad)
     for line in skill.splitlines():
@@ -131,10 +146,22 @@ def compliance():
         if not prefix.endswith('$S/'):
             errors.append('unanchored package path near: '+skill[match.start():match.start()+40].replace('\n',' '))
     for block in re.findall(r'```sh\n(.*?)```',skill,re.S):
-        for token in ('export PYTHONDONTWRITEBYTECODE=1','S="${SKILL_DIR:-/skills/weekly-skill}"',
-                      '[ -d "$S/scripts" ]','mkdir -p "$W" "$O"'):
+        if '/app/output}}' in block or 'O="${OUTPUT_DIR:-/app/output}"' not in block:
+            errors.append('sh block invalid O assignment')
+        for token in ('export PYTHONDONTWRITEBYTECODE=1','SKILL_DIR','SKILL.md',
+                      '[ -d "$d/scripts" ]','export S I W O','mkdir -p "$W" "$O"'):
             if token not in block:
                 errors.append('sh block missing bootstrap token: '+token)
+    hc_dir = ROOT / 'scripts' / 'harness_core'
+    for fname, expected_sha in HARNESS_CORE_SHA256.items():
+        fp = hc_dir / fname
+        if not fp.is_file():
+            errors.append('missing harness_core file: '+fname)
+        elif hashfile(fp) != expected_sha:
+            errors.append('harness_core SHA-256 mismatch: '+fname)
+    extra_hc = sorted(p.name for p in hc_dir.glob('*') if p.is_file() and p.name not in HARNESS_CORE_SHA256) if hc_dir.is_dir() else []
+    if extra_hc:
+        errors.append('unexpected harness_core files: '+str(extra_hc))
     sub=(ROOT/'SUBMISSION.md').read_text('utf-8')
     lines=sub.splitlines()
     if not 55<=len(lines)<=68:
@@ -171,15 +198,24 @@ def strict_github():
     owner,repo=url.rsplit('/',2)[-2:]
     raw='https://raw.githubusercontent.com/%s/%s/main/SKILL.md'%(owner,repo)
     body=''
+    import time
     for target in (url,raw):
-        try:
-            with urllib.request.urlopen(target,timeout=30) as resp:
-                if resp.status!=200:
-                    errors.append('HTTP %s for %s'%(resp.status,target))
-                if target==raw:
-                    body=resp.read().decode('utf-8','replace')
-        except Exception as exc:
-            errors.append('fetch failed %s: %s'%(target,str(exc)[:160]))
+        last_exc = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(target,timeout=30) as resp:
+                    if resp.status!=200:
+                        errors.append('HTTP %s for %s'%(resp.status,target))
+                    if target==raw:
+                        body=resp.read().decode('utf-8','replace')
+                    last_exc = None
+                    break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(1.0)
+        if last_exc is not None:
+            errors.append('fetch failed %s: %s'%(target,str(last_exc)[:160]))
     if body and 'name: reading-annotation-knowledge-vault' not in body:
         errors.append('remote SKILL.md name mismatch')
     return errors
@@ -422,9 +458,9 @@ def main(mode,args):
                 check(run(w)==[],'empty batch')
                 audit=pack(w,o)
                 result=load(o/'result.json')
-                check(audit['status']=='completed' and result['status']=='ok' and
+                check(audit['status']=='complete' and result['status']=='ok' and
                       len(audit['gates'])==6 and all(g['passed'] for g in audit['gates']),audit)
-                check(load(o/'_audit/validation.json')['status']=='completed' and
+                check(load(o/'_audit/validation.json')['status']=='complete' and
                       len(load(o/'_index/note_cards.json'))==count,'track snapshot')
                 return {i['status'] for i in audit['uncertainty']}
             v=build(w)
@@ -596,9 +632,10 @@ def main(mode,args):
                 check((o/'library/r.bib').stat().st_mode & 0o777==0o444,'fallback mode')
                 bib=(o/'_index/library.bib').read_text()
                 check('  title =' not in bib and all(k+' = {1}' in bib for k in extras),bib)
-                with (o/'_audit/operations.jsonl').open('a') as log:
+                with (o/'_audit/operations.json').open('a') as log:
                     log.write('\n \n')
                 check(rollback(o,True)['verified'],'whitespace in journal')
+                check(not list(o.rglob('*.jsonl')), 'zero runtime jsonl')
             finally:
                 (src/'locked').chmod(0o755)
                 (src/'denied.txt').chmod(0o644)
@@ -844,9 +881,10 @@ def main(mode,args):
             run(w)
             audit=pack(w,o)
             brief=(o/'final_reply_brief.md').read_text('utf-8')
-            check(len(brief)<=1100,'brief length')
+            from harness_core.bounded_io import estimate_tokens
+            check(len(brief)<=1100 and estimate_tokens(brief)<=400,'brief length/tokens')
             tokens=['卡片','证据链','精确重复','迁移','问答','门禁','result.json','curation_report.md']
-            if audit['status']!='completed':
+            if audit['status'] not in ('complete','completed'):
                 tokens.append('partial_diagnostics')
             for token in tokens:
                 check(token in brief,token)
@@ -875,26 +913,103 @@ def main(mode,args):
             v2_limits()
             v2_brief()
         test('22 v2 bootstrap / skeleton guard / schema edges / fallback / limits / brief',v2_all)
+
+        def card_a_all():
+            from harness_core.bounded_io import estimate_tokens
+            src, w, o = base / 'card_a_in', base / 'card_a_w', base / 'card_a_o'
+            write(src / 'case.json', {
+                'case_id': 'card-a-e2e',
+                'questions': [{'id': 'Q1', 'question': '交叉验证'}],
+                'output_contract': {
+                    '$defs': {'core': {'type': 'object', 'properties': {'case_id': {'type': 'string'}, 'status': {'enum': ['complete', 'partial']}}}},
+                    'allOf': [{'$ref': '#/$defs/core'}, {'type': 'object', 'properties': {'summary': {'type': 'object'}, 'note_cards': {'type': 'array'}}, 'required': ['summary']}],
+                    'unevaluatedProperties': False,
+                },
+            })
+            write(src / 'task.md', '# 任务说明\n核对交叉验证。\n')
+            write(src / 'note_v1.md', '第2页 ==交叉验证方法== #方法\n')
+            write(src / 'note_v2.md', '第4页 ==交叉验证方法== #方法\n')
+            for cmd_args in [
+                ('bootstrap', '--work', w, '--input', src, '--output', o),
+                ('inventory', '--work', w),
+                ('inspect', '--work', w, '--summary', '--max-chars', 3200),
+                ('inspect', '--work', w, '--case', '--task', '--max-chars', 3200),
+                ('inspect', '--work', w, '--skeleton-hints', '--max-chars', 3200),
+                ('plan', '--work', w, '--emit-skeleton'),
+                ('plan', '--work', w, '--plan', w / 'plan_skeleton.json'),
+                ('execute', '--work', w),
+                ('reconcile', '--work', w, '--scaffold-draft'),
+                ('reconcile', '--work', w, '--payload', w / 'payload_skeleton.json'),
+                ('compile', '--work', w),
+                ('audit', '--work', w),
+                ('status', '--work', w),
+            ]:
+                p_out = run_cli('skill_runner.py', *cmd_args)
+                check(p_out.returncode == 0, (cmd_args[0], p_out.returncode, p_out.stdout[-300:], p_out.stderr[-300:]))
+                check(len(p_out.stdout) <= 3200, (cmd_args[0], len(p_out.stdout)))
+            res = load(o / 'result.json')
+            check(res['status'] == 'complete' and set(res) <= {'case_id', 'status', 'summary', 'note_cards'}, res)
+            check(load(o / 'gate_report.json')['status'] == 'complete', 'gate_report complete')
+            diag = load(w / 'partial_diagnostics.json')
+            check(diag['status'] == 'complete' and diag.get('superseded_by') == 'audit_pass' and diag['uncomputed_required_fields'] == [], diag)
+            st = load(w / 'state.json')
+            check(st['status'] == 'complete', st)
+            brief = (o / 'final_reply_brief.md').read_text('utf-8')
+            check(estimate_tokens(brief) <= 400 and 'partial' not in brief.lower() and '待核验' not in brief, brief)
+            rep = (o / 'curation_report.md').read_text('utf-8')
+            check('~~~json' not in rep and '```json' not in rep, 'no raw json in report')
+            for cm in (o / 'cards').glob('*.md'):
+                check('~~~json' not in cm.read_text('utf-8'), cm.name)
+            check(not list(o.rglob('*.jsonl')) and not list(w.rglob('*.jsonl')), 'zero jsonl in out/work')
+            # ErrorAccumulator multi-error aggregation
+            write(w / 'bad_plan.json', {
+                'review_overlay': [{'annotation_id': 'missing-id', 'type': 'bad', 'claim': 'TODO'}],
+                'questions': [{'id': 'Q9', 'question': ''}],
+            })
+            ep = run_cli('skill_runner.py', 'plan', '--work', w, '--plan', w / 'bad_plan.json')
+            check(ep.returncode == 2 and load(w / 'plan_errors.json')['error_count'] >= 2, ep.stdout)
+            # Rollback-to + resume-from
+            rb = run_cli('skill_runner.py', 'run-auto', '--work', w, '--input', src, '--output', o, '--rollback-to', 'plan', '--resume-from', 'plan')
+            check(rb.returncode == 0 and load(w / 'state.json')['status'] == 'complete', rb.stdout)
+            # Unresolved $ref fail-closed + critical missing
+            src_m, wm, om = base / 'miss_in', base / 'miss_w', base / 'miss_o'
+            write(src_m / 'case.json', {
+                'case_id': 'crit-miss',
+                'missing': [{'field': 'ocr_layer', 'critical': True, 'reason': 'unreadable scan'}],
+                'output_contract': {'properties': {'status': {'enum': ['complete', 'partial']}, 'x': {'$ref': '#/$defs/nope'}}, 'required': ['status']},
+            })
+            write(src_m / 'doc.md', '==证据文本==\n')
+            run_cli('skill_runner.py', 'run-auto', '--work', wm, '--input', src_m, '--output', om)
+            check(load(om / 'result.json')['status'] == 'partial', 'critical missing + unresolved ref blocks complete')
+        test('23 Card A harness_core / skill_runner / ErrorAccumulator / Draft 2020-12 / zero jsonl', card_a_all)
     print('%d/%d PASS (%s)'%(passed,total,'stdlib-only' if mode else 'default'))
     errors=[] if args.skip_compliance else compliance()
     for item in errors:
         print('COMPLIANCE_FAIL',item)
+    gh_errors = strict_github() if args.strict_github else []
+    for item in gh_errors:
+        print('GITHUB_FAIL', item)
     summary=dict(passed=passed,total=total,mode='stdlib-only' if mode else 'default',
-                 core_uid=core.get('uid'),core_sha256=core.get('sha256'),compliance_passed=not errors)
+                 core_uid=core.get('uid'),core_sha256=core.get('sha256'),
+                 harness_core_sha_ok=all(not e.startswith(('missing harness_core','harness_core SHA-256','unexpected harness_core')) for e in errors),
+                 compliance_passed=not errors)
+    if args.strict_github:
+        summary['strict_github_passed'] = not gh_errors
     line=json.dumps(summary,ensure_ascii=False)
     if args.max_chars>0 and len(line)>args.max_chars:
         line=bounded_json(summary,args.max_chars)
     print(line)
-    return int(passed!=total or bool(errors))
+    return int(passed!=total or bool(errors) or bool(gh_errors))
 
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--stdlib-only',action='store_true')
     p.add_argument('--strict-github',action='store_true')
+    p.add_argument('--github-only',action='store_true')
     p.add_argument('--skip-compliance',action='store_true')
     p.add_argument('--compliance-only',action='store_true')
-    p.add_argument('--max-chars',type=int,default=3500)
+    p.add_argument('--max-chars',type=int,default=3200)
     args=p.parse_args()
     if args.stdlib_only:
         os.environ['S4_STDLIB_ONLY']='1'
@@ -904,7 +1019,7 @@ if __name__=='__main__':
             print('COMPLIANCE_FAIL',item)
         print(json.dumps(dict(compliance_passed=not errors),ensure_ascii=False))
         sys.exit(int(bool(errors)))
-    if args.strict_github:
+    if args.github_only:
         errors=strict_github()
         for item in errors:
             print('GITHUB_FAIL',item)

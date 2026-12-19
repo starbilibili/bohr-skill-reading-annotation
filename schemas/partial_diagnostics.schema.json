@@ -8,7 +8,11 @@
   "properties": {
     "case_id": {"type": ["string", "null"], "description": "Original case identifier even when the strict result contract omits it."},
     "stage": {"enum": ["bootstrap", "checkpoint", "pack", "fallback"]},
-    "internal_status": {"enum": ["completed", "partial"], "description": "Internal status; never mapped to completed synonyms by the contract projection."},
+    "status": {"enum": ["complete", "completed", "partial"]},
+    "superseded_by": {"type": ["string", "null"]},
+    "missing_declared_items": {"type": "array"},
+    "uncomputed_required_fields": {"type": "array", "items": {"type": "string"}},
+    "internal_status": {"enum": ["complete", "completed", "partial"], "description": "Internal status; never mapped to completed synonyms by the contract projection."},
     "contract_status": {"enum": ["ok", "errors", "unknown"]},
     "strict_additional_properties": {"type": "boolean"},
     "omitted_fields_due_to_strict": {

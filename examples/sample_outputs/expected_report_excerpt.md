@@ -5,7 +5,7 @@
 
 |内部状态|契约投影键|封闭契约省略状态键|
 |---|---|---|
-|completed|case_id、summary、sources、status|False|
+|complete|case_id、summary、sources、status|False|
 
 |文件角色|状态|数量|
 |---|---|---|
@@ -40,4 +40,4 @@
 
 ## 6 交接与恢复
 
-回滚演练：`python3 -B "$S/scripts/materialize_and_rollback.py" --output "$R" --rollback --verify --max-chars 3500`，verified=true、removed=15、failures=0（合成示意）。
+回滚演练：`python3 -B "$S/scripts/materialize_and_rollback.py" --output "$R" --rollback --verify --max-chars 3200`，verified=true、removed=15、failures=0（合成示意）。

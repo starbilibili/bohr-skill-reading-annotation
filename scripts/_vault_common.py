@@ -966,7 +966,137 @@ def parse(data, path, stdlib=False):
 
 
 def distinct_roots(*paths):
-    for i,p in enumerate(paths):
-        for q in paths[i+1:]:
-            if p.resolve()==q.resolve() or p.resolve() in q.resolve().parents or q.resolve() in p.resolve().parents:
+    resolved = []
+    for p in paths:
+        raw = Path(p).absolute()
+        if raw.is_symlink():
+            raise ValueError("symlink directory not allowed: " + str(p))
+        resolved.append(raw.resolve())
+    for i, rp in enumerate(resolved):
+        for rq in resolved[i+1:]:
+            if rp == rq or rp in rq.parents or rq in rp.parents:
                 raise ValueError("use separate input, work and output directories")
+
+
+def resolve_skill_root(explicit=None):
+    """Locate skill package root containing SKILL.md and scripts/ without hardcoding."""
+    candidates = []
+    for raw in (
+        explicit,
+        os.environ.get("SKILL_DIR"),
+        os.environ.get("S"),
+        str(Path(__file__).resolve().parents[1]),
+        str(Path.cwd()),
+        "/skills/weekly-skill",
+        "/skills/reading-annotation-knowledge-vault",
+    ):
+        if raw:
+            candidates.append(Path(raw))
+    for cand in candidates:
+        try:
+            rc = cand.resolve()
+        except OSError:
+            continue
+        if (rc / "SKILL.md").is_file() and (rc / "scripts" / "_vault_common.py").is_file():
+            return rc
+    return Path(__file__).resolve().parents[1]
+
+
+def case_missing_declarations(case):
+    """Normalize case.json[missing] declarations into structured items."""
+    raw = case.get("missing") if isinstance(case, dict) else None
+    if raw is None:
+        return []
+    items = []
+
+    def norm_entry(entry, critical=False):
+        if isinstance(entry, str) and entry.strip():
+            return dict(item=entry.strip(), critical=bool(critical), source="case.json.missing")
+        if isinstance(entry, dict):
+            name = next(
+                (entry[k].strip() for k in ("item", "path", "name", "field", "id", "material")
+                 if isinstance(entry.get(k), str) and entry[k].strip()),
+                None,
+            )
+            if name is None:
+                name = json.dumps(entry, ensure_ascii=False, sort_keys=True)[:160]
+            sev = str(entry.get("severity") or "").strip().lower()
+            crit = bool(critical) or (entry.get("critical") is True) or (entry.get("blocking") is True) or (sev in ("critical", "blocking"))
+            rec = dict(item=name, critical=crit, source="case.json.missing")
+            for k in ("reason", "impact", "affected_fields", "fields", "severity"):
+                if entry.get(k) not in (None, "", []):
+                    rec[k] = entry[k]
+            return rec
+        return None
+
+    if isinstance(raw, dict):
+        for k, val in raw.items():
+            crit = str(k).strip().lower() in ("critical", "critical_missing", "blocking", "required")
+            seq = val if isinstance(val, list) else [val]
+            for e in seq:
+                rec = norm_entry(e, crit)
+                if rec:
+                    items.append(rec)
+    elif isinstance(raw, list):
+        for e in raw:
+            rec = norm_entry(e, False)
+            if rec:
+                items.append(rec)
+    else:
+        rec = norm_entry(raw, False)
+        if rec:
+            items.append(rec)
+    return items
+
+
+CURATION_ANCHOR_RX = re.compile(r"\[(?:S\d+|P\d+|a-[a-f0-9]+|c-[a-f0-9]+)(?::[^\]]+)?\]")
+CURATION_ID_RX = re.compile(
+    r"(?i)(?:\b(?:doi|10\.\d{4,9}/\S+|arXiv:\S+|sha256[:= ]*[a-f0-9]{6,}|[ac]-[a-f0-9]{6,}|Q\d+|v\d+(?:\.\d+)*)\b)"
+)
+CURATION_STATS_RX = re.compile(r"(?i)\b(?:p|q|r|t|f|z|n|k)\s*[=<>≤≥]\s*-?\d+(?:\.\d+)?")
+CURATION_LABELS = {
+    "files": "文件|文档|资料|documents?|files?",
+    "annotations": "批注|标注|annotations?",
+    "cards": "卡片|note_cards|cards?",
+    "duplicates": "重复|精确重复|duplicates?|aliases",
+    "versions": "版本边|版本|versions?",
+    "edges": "关联|边|edges?|links?",
+    "queries": "问题|问答|queries|questions?",
+}
+CURATION_GLOBAL_RX = re.compile(r"全库|全部|总计|共|合计|overall|total|corpus|vault", re.I)
+
+
+def verify_curation_numbers(text, counts, quotes=()):
+    """Audit prose counts against machine counts while ignoring verbatim quotes, anchors, IDs, dates, stats."""
+    work_txt = str(text or "")
+    for q in quotes:
+        if isinstance(q, str) and len(q.strip()) >= 3:
+            work_txt = work_txt.replace(q, " ")
+    work_txt = re.sub(r"```.*?```|~~~.*?~~~|`[^`]+`", " ", work_txt, flags=re.S)
+    work_txt = CURATION_ANCHOR_RX.sub(" ", work_txt)
+    work_txt = re.sub(r"(?<!\d)(\d{4})[-年/](\d{1,2})(?:[-月/](\d{1,2})日?|月)?(?!\d)", " ", work_txt)
+    work_txt = re.sub(r"(?i)(?<!\d)(?:19|20)\d{2}\s*(?:[-–—至]|vs\.?)\s*(?:19|20)\d{2}(?!\d)", " ", work_txt)
+    work_txt = CURATION_ID_RX.sub(" ", work_txt)
+    work_txt = CURATION_STATS_RX.sub(" ", work_txt)
+    work_txt = re.sub(r"(?m)^\s*\d+[.)、]\s|^#{1,6}\s*\d+(?:\.\d+)*[.、]?\s|^\|[-| ]+\|$", " ", work_txt)
+    errors = []
+
+    def check_ratio(m, lk, rk):
+        for grp, k in ((1, lk), (2, rk)):
+            if k in counts and int(m.group(grp)) != int(counts[k]):
+                errors.append(m.group(0))
+        return " "
+
+    work_txt = re.sub(r"门禁[ \t]*(\d+)\s*/\s*(\d+)", lambda m: check_ratio(m, "gates_passed", "gates_total"), work_txt)
+    work_txt = re.sub(r"问答[ \t]*(\d+)\s*/\s*(\d+)", lambda m: check_ratio(m, "answers_matched", "queries"), work_txt)
+    for key, label in CURATION_LABELS.items():
+        if key not in counts:
+            continue
+        pat1 = r"(?:" + label + r")[总一共数量计为有:：=是了 \t]*(\d+)"
+        pat2 = r"(\d+)[ \t]*(?:篇|条|个|项|份|张|处|件|files?|cards?|annotations?)?[ \t]*(?:" + label + r")"
+        for pat in (pat1, pat2):
+            for m in re.finditer(pat, work_txt, flags=re.I):
+                clause = re.split(r"[。；;.!?！？\n]", work_txt[:m.start()])[-1] + m.group(0)
+                if CURATION_GLOBAL_RX.search(clause) and int(m.group(1)) != int(counts[key]):
+                    errors.append(m.group(0).strip())
+    return errors

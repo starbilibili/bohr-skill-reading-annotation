@@ -1,5 +1,6 @@
 """Evidence retrieval with explicit filters, audit modes and zero-hit diagnostics."""
 from _vault_common import *
+from harness_core.bounded_io import HARD_MAX_CHARS
 
 SKIP = {'example','examples','output_contract','schema','sample','rubric','expected','answers','示例'}
 GROUP = re.compile(r'queries|questions?|search(es)?|retrieval|检索|问题|查询|提问|查找',re.I)
@@ -11,7 +12,7 @@ FRAMING = re.compile(
     r'全部|所有|关系|是什么|情况|查看|资料|找出|显示|统计|文档|记录|问题|错误|历史|[有的请和或及与中里]|'
     r'\b(?:duplicates?|aliases|versions?|revisions?|conflicts?|exceptions?|notes?|cards?|annotations?|'
     r'highlights?|show|list|find|all|files?|documents?|records?|issues?|errors?|relationships?|history|'
-    r'failed|failures?|unreadable|quarantined?|skipped|please|what|which|are|the|in|and|or|of|me)\b|[\W_]+')
+    r'failed|failures?|unreadable|quarantined?|skipped|manuscripts?|papers?|articles?|works?|items?|entries?|transitions?|changes?|cross-version|cross|between|for|please|what|which|are|the|in|and|or|of|me)\b|[\W_]+')
 AUDITS = {'duplicate':'duplicates','aliases':'duplicates','版本':'versions','version':'versions',
           'exceptions':'exceptions','failures':'exceptions','conflict':'conflicts','冲突':'conflicts',
           'notes':'cards','note':'cards','annotation':'annotations','files':'documents','metadata':'documents',
@@ -304,7 +305,7 @@ if __name__=='__main__':
     p.add_argument('--limit',type=int,default=20)
     p.add_argument('--save',action='store_true')
     p.add_argument('--summary',action='store_true')
-    p.add_argument('--max-chars',type=int,default=3500)
+    p.add_argument('--max-chars',type=int,default=HARD_MAX_CHARS)
     p.add_argument('--offset',type=int,default=0)
     for f in FIELDS:
         p.add_argument('--'+f)

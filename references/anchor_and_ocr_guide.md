@@ -23,4 +23,4 @@
 - 轻量 BibTeX 支持引号、嵌套大括号和简单裸值。RIS 按 ER 分隔。TeX 只识别常用标记，不展开宏。Markdown 表格按竖线分列。YAML 支持缩进映射、序列、基础标量和 JSON 风格行内值，不展开别名或多行块。XML 按本地标签取值。行号、段号和记录号从 1 起。
 - config/annotation_schema.yaml 的 color_meanings 默认为空。只在有图例时将实际颜色字符串（如 yellow 或数组的字符串表示）映射至语义，并保留图例位置。未配置的值保持 null。
 
-单文件限流复查：`python3 -B "$S/scripts/scan_and_extract.py" --work "$W" --summary --entry <相对路径> --max-chars 3500`（先按 SKILL.md 自举 S/W）。缺材料或扫描异常时的降级证据见 $W/partial_diagnostics.json 与 $O/final_reply_brief.md。
+单文件限流复查：`python3 -B "$S/scripts/scan_and_extract.py" --work "$W" --summary --entry <相对路径> --max-chars 3200`（先按 SKILL.md 自举 S/W）。缺材料或扫描异常时的降级证据见 $W/partial_diagnostics.json 与 $O/final_reply_brief.md。

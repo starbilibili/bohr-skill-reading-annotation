@@ -1,6 +1,8 @@
 """Build evidence cards and bounded, auditable relationships."""
 import itertools
 from _vault_common import *
+from harness_core.bootstrap_skeleton import has_placeholder_guard
+from harness_core.bounded_io import HARD_MAX_CHARS
 
 
 def pick(row,*names):
@@ -232,7 +234,7 @@ def build(work,overlay=None):
             if isinstance(raw,dict) and 'cards' in raw and all(
                     value is None or isinstance(value,str) and not value.strip() for value in semantic):
                 continue
-            if any(isinstance(value,str) and value.strip() and has_placeholder(value) for value in semantic):
+            if any(isinstance(value,str) and value.strip() and (has_placeholder(value) or has_placeholder_guard(value)) for value in semantic):
                 reviews.append(dict(status='ungrounded_rejected',reason='placeholder_rejected',edit=edit))
                 continue
             a = by_id.get(edit['annotation_id'])
@@ -264,7 +266,7 @@ if __name__=='__main__':
     p.add_argument('--emit-skeleton',action='store_true')
     p.add_argument('--summary',action='store_true')
     p.add_argument('--json',action='store_true',dest='json_out')
-    p.add_argument('--max-chars',type=int,default=3500)
+    p.add_argument('--max-chars',type=int,default=HARD_MAX_CHARS)
     args = p.parse_args()
     v = build(args.work,args.review_overlay)
     if args.emit_skeleton:

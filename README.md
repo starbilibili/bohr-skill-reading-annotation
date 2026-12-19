@@ -8,7 +8,7 @@
 
 1. 把待整理材料放入一个只读输入目录，附上含 case_id 的 case.json（可选 task.md、questions、output_contract）。
 2. 设 `S` 为本包根目录（平台用 `SKILL_DIR`），`I/W/O` 指向互不嵌套的输入/工作/输出目录；每段命令独立自举这些变量，不跨回合继承，不使用 cd。
-3. 依次运行 scan_and_extract（--bootstrap 保底 / --emit-skeleton 空骨架）→ build_knowledge_graph → materialize_and_rollback → query_vault → validate_and_pack；所有回显带 `--summary --max-chars 3500`，最终答复直接引用 `$O/final_reply_brief.md`。
+3. 使用单入口 `skill_runner.py`（`bootstrap` / `inventory` / `plan --emit-skeleton` / `run-auto` / `audit`），或分步调用各核心脚本；所有回显带 `--summary --max-chars 3200`，最终答复直接引用 `$O/final_reply_brief.md`。
 
 ## 环境与来源
 
@@ -32,7 +32,7 @@
 |materialize_and_rollback.py|--work、--output、--no-copy 或 --rollback [--verify]、--summary、--max-chars N|生成 materialization.json 与实际副本、卡片和索引；stdout 恒为 <= max-chars 的合法 JSON，超长 failures 安全裁剪并提示完整审计路径|
 |query_vault.py|--work、--case FILE、--questions FILE、--query / -q、--kind、--limit N、--save、--summary、--max-chars N、--offset N 及下列过滤器|批量全量写 queries.json，stdout 限流摘要。--questions 剥离 _ 引导键并拒绝空问题/占位符（退出码 2）|
 |validate_and_pack.py|--work、--output、--checkpoint、--projection JSON或FILE、--summary、--json、--max-chars N|扫描后可先写 partial。核心工作文件缺失/损坏时自动 fallback：保留已物化 library/ 与 _index/，更新合法 result.json、partial_diagnostics.json 与简报并退出码 2|
-|self_check.py|--stdlib-only、--strict-github、--skip-compliance、--compliance-only|临时生成材料，运行 22 组断言并清理，附全包静态合规检查。默认 `python3 -B scripts/self_check.py`（不加 -S，允许探测可选解析器）；仅隔离测试用 `python3 -B -S scripts/self_check.py --stdlib-only`。双模式 core_sha256 必须一致；--strict-github 匿名核验公开仓双 HTTP 200|
+|self_check.py|--stdlib-only、--strict-github、--skip-compliance、--compliance-only|临时生成材料，运行 23 组断言（含 Card A harness_core 6/6 SHA-256 校验与单入口状态机）并清理，附全包静态合规检查。默认 `python3 -B scripts/self_check.py`（不加 -S，允许探测可选解析器）；仅隔离测试用 `python3 -B -S scripts/self_check.py --stdlib-only`。双模式 core_sha256 必须一致；--strict-github 匿名核验公开仓双 HTTP 200|
 
 退出码 0 代表该命令执行完毕，未命中、检查点和有缺口但门禁有效的结果也可返回 0。退出码 1 表示回归失败、物化冲突、回滚或门禁失败等；2 表示命令行参数错误、bootstrap 阻断（输入缺失/损坏）、占位符拦截或不可恢复 fallback。解析失败按文件隔离。返回 2 时严禁删除已落盘 library/ 与 _index/，先查 partial_diagnostics.json 与 _audit/validation.json 再如实交接。
 
@@ -53,14 +53,14 @@
 |位置|内容|
 |---|---|
 |result.json、curation_report.md|原契约投影及六章交接报告|
-|final_reply_brief.md|<=1,100 字符直出简报：状态、卡片分布、证据链、重复/迁移、问答命中、门禁与产物路径|
+|final_reply_brief.md|<= 400 tokens（<= 1,100 字符）直出简报：状态、卡片分布、证据链、重复/迁移、问答命中、门禁与产物路径|
 |工作区 partial_diagnostics.json、scan_bootstrap.json|降级/启动诊断：阻断原因、契约省略键、门禁明细与恢复动作（schemas/partial_diagnostics.schema.json 定义结构）|
 |_index/documents.json、directories.json、manifest.csv|逐项元数据、目录和权限、别名、复制去向及状态|
 |_index/library.bib|仅导出有源键且含可用字段的记录，允许空。原始 file 字段供追溯，副本位置按 manifest.csv 的 destination 查找|
 |_index/annotations.json、note_cards.json、knowledge_graph.json|批注数组、卡片数组、边与版本决定。字段见 config 和引用指南|
 |_index/queries.json|问题、命中、证据、诊断与放宽建议|
 |library/、cards/|规范副本和可编辑的逐卡 Markdown，在有对应内容时创建|
-|_audit/operations.jsonl、provenance.json、validation.json|操作、配置及脚本哈希、运行标识、六道校验与不确定性|
+|_audit/operations.json（兼容读旧 operations.jsonl）、provenance.json、validation.json|操作、配置及脚本哈希、运行标识、六道校验与不确定性|
 
 ### 复核与维护
 
