@@ -320,13 +320,21 @@ def scan(root, work, excludes=(), stdlib=False, case_path=None):
                 year = re.search(r"(?:19|20)\d{2}", str(meta.get("date") or ""))
                 if year:
                     meta["year"] = year[0]
+            if (row["role"] == "administrative"
+                    and row["extension"] in (".md", ".markdown", ".txt")
+                    and row["annotations"] and not row["records"]):
+                row["role"] = "material"
             if row.get("empty_pages") and not row["text"].strip():
                 row["status"] = "unextractable_scan_layer"
                 row["issues"].append("no_decodable_text")
             elif row["extension"] in (".png", ".jpg", ".jpeg", ".tiff", ".tif", ".webp", ".bmp", ".gif"):
                 row["status"] = "unextractable_scan_layer"
-            elif row.get("empty_pages") or any(not issue.startswith("decoded_as:") and
-                                               issue not in ("frontmatter_skipped", "invalid_ocr_confidence") for issue in row["issues"]):
+            elif row.get("empty_pages") and row["text"].strip():
+                if "partial_empty_pages" not in row["issues"]:
+                    row["issues"].append("partial_empty_pages")
+                row["status"] = "partial"
+            elif any(not issue.startswith("decoded_as:") and
+                     issue not in ("frontmatter_skipped", "invalid_ocr_confidence") for issue in row["issues"]):
                 row["status"] = "partial"
             for i, a in enumerate(row["annotations"]):
                 a.update(source=rel, sha256=row["sha256"], id="a-" + uid(row["sha256"], i, a["anchor"], a["type"]))

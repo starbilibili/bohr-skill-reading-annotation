@@ -1100,3 +1100,80 @@ def verify_curation_numbers(text, counts, quotes=()):
                 if CURATION_GLOBAL_RX.search(clause) and int(m.group(1)) != int(counts[key]):
                     errors.append(m.group(0).strip())
     return errors
+
+
+GROUND_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "been",
+    "into", "via", "can", "may", "has", "have", "had", "not", "but", "its", "their",
+    "they", "such", "than", "then", "also", "more", "most", "both", "each", "only",
+    "when", "where", "which", "while", "about", "under", "over", "between", "within",
+    "without", "during", "across", "after", "before", "using", "used", "use", "based",
+    "show", "shows", "shown", "indicate", "indicates", "suggest", "suggests", "study",
+    "paper", "result", "results", "note", "claim", "summary",
+})
+
+
+def _norm_ws_dehyphen(text):
+    s = re.sub(r"-\s*\n\s*", "", str(text or ""))
+    return " ".join(s.split())
+
+
+def _grounding_tokens(text):
+    s = str(text or "")
+    ascii_toks = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", s) if w.lower() not in GROUND_STOPWORDS]
+    cjk_seqs = re.findall(r"[\u4e00-\u9fff]{2,}", s)
+    cjk_bigrams = []
+    for seq in cjk_seqs:
+        if len(seq) == 2:
+            cjk_bigrams.append(seq)
+        else:
+            cjk_bigrams.extend(seq[i:i + 2] for i in range(len(seq) - 1))
+    return ascii_toks, cjk_bigrams
+
+
+def _sig_numbers(text):
+    return set(re.findall(r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?%|\d+\.\d+|\d{2,})(?![A-Za-z0-9_])", str(text or "")))
+
+
+def evaluate_claim_grounding(claim, source_text, *, evidence_anchor=None, claim_id=None, full_annotation_text=None):
+    """Verify claim grounding via verbatim, whitespace-normalized, or anchored academic paraphrase."""
+    if not isinstance(claim, str) or not claim.strip():
+        return False, "empty_claim", ""
+    if not isinstance(source_text, str) or not source_text.strip():
+        return False, "empty_source", ""
+    if claim in source_text:
+        return True, "verbatim", claim
+    n_claim = _norm_ws_dehyphen(claim)
+    n_src = _norm_ws_dehyphen(source_text)
+    if n_claim and n_claim in n_src:
+        return True, "normalized_verbatim", claim
+    try:
+        from harness_core.bootstrap_skeleton import overclaim_guard
+        oc = overclaim_guard(claim)
+        if oc and any(tok not in source_text for tok in oc):
+            return False, "overclaim_in_paraphrase", ""
+    except Exception:
+        pass
+    src_pool = source_text + "\n" + str(full_annotation_text or "")
+    claim_nums = _sig_numbers(claim)
+    if claim_nums and not claim_nums <= _sig_numbers(src_pool):
+        if any(num not in src_pool for num in claim_nums):
+            return False, "ungrounded_numeric_claim", ""
+    if isinstance(evidence_anchor, str) and evidence_anchor.strip():
+        n_ea = _norm_ws_dehyphen(evidence_anchor)
+        if evidence_anchor in source_text or (n_ea and n_ea in n_src):
+            c_asc, c_cjk = _grounding_tokens(claim)
+            s_asc, s_cjk = _grounding_tokens(src_pool)
+            if (set(c_asc) & set(s_asc)) or (set(c_cjk) & set(s_cjk)) or (isinstance(claim_id, str) and claim_id.strip()):
+                return True, "paraphrase_anchored", evidence_anchor
+    c_asc, c_cjk = _grounding_tokens(claim)
+    s_asc, s_cjk = _grounding_tokens(source_text)
+    matched_c = len(set(c_asc) & set(s_asc)) + len(set(c_cjk) & set(s_cjk))
+    total_c = len(set(c_asc)) + len(set(c_cjk))
+    if total_c == 0:
+        return False, "no_content_tokens", ""
+    min_req = 1 if (len(set(s_asc)) + len(set(s_cjk)) <= 1 and total_c <= 2) else 2
+    if matched_c >= min_req and (matched_c / total_c) >= 0.40:
+        anchor_out = evidence_anchor if (isinstance(evidence_anchor, str) and evidence_anchor.strip()) else source_text[:160]
+        return True, "paraphrase_anchored", anchor_out
+    return False, "insufficient_source_overlap", ""

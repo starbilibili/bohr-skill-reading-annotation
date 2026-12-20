@@ -16,7 +16,7 @@ python3 -B -S scripts/self_check.py --stdlib-only
 python3 -B scripts/self_check.py --strict-github
 ```
 
-前两条预期各 `23/23 PASS`，且双模式输出**完全一致的 64 位 `core_sha256`**（前 20 位 `9f380e41f9372755a5fc`）；第三条需网络，匿名核验公开仓与 raw SKILL.md 双 HTTP 200。分步指令见 SKILL.md，最小演练见 examples/minimal_walkthrough.md。
+前两条预期各 `23/23 PASS`，且双模式输出**完全一致的 64 位 `core_sha256`**（前 20 位 `c54a47767f58fb521f40`）；第三条需网络，匿名核验公开仓与 raw SKILL.md 双 HTTP 200。分步指令见 SKILL.md，最小演练见 examples/minimal_walkthrough.md。
 
 产物路径：工作区 `$W`（scan/vault/queries/骨架/诊断），交付区 `$O`（result.json、报告、简报、library/、cards/、_index/、_audit/）；输入、工作、输出三目录互不嵌套。
 
@@ -50,7 +50,7 @@ python3 -B scripts/self_check.py --strict-github
 - Before：参考文献区 DOI `10.5678/no` 混入首页元数据；虚构声明 `"完全虚构结论"` 写入笔记；冲突改版被强行合并。
 - After：References 前截断锁定首页 `10.1234/first`；虚构声明记 `ungrounded_rejected` 拒入卡片；冲突记 `conflict_preserved` 双版本并存。
 
-本地回归实测（均为合成验证、非官分）：默认与 --stdlib-only 双模式各 **23/23 PASS**，核心指纹一致（24 文件、41 批注、41 卡片，`9f380e41f9372755a5fc`）。第 22–23 组覆盖 Card A 单入口 10 子命令（`skill_runner.py` + `harness_core` 6/6 SHA 一致）、`ErrorAccumulator`、Draft 2020-12（含未解析 `$ref` fail-closed）、`case.json["missing"]` 披露与 <=3200 字符限流。随包演练中三个 Markdown 路径归并为两个版本，记录第 2 页→第 5 页迁移，独立回滚验证移除 15 项、失败 0 项（合成计时、非官分）。
+本地回归实测（均为合成验证、非官分）：默认与 --stdlib-only 双模式各 **23/23 PASS**，核心指纹一致（24 文件、41 批注、41 卡片，`c54a47767f58fb521f40`）。第 22–23 组覆盖 Card A 单入口 10 子命令（`skill_runner.py` + `harness_core` 6/6 SHA 一致）、`ErrorAccumulator`、Draft 2020-12（含未解析 `$ref` fail-closed）、`case.json["missing"]` 披露与 <=3200 字符限流。随包演练中三个 Markdown 路径归并为两个版本，记录第 2 页→第 5 页迁移，独立回滚验证移除 15 项、失败 0 项（合成计时、非官分）。
 
 **生态贡献**：Python 3.9+ 纯标准库零依赖离线运行，MIT 许可，可直接被他包复用：
 - **扩展点 1**：复用 config/note_card_schema.yaml + config/taxonomy_and_links.yaml + references/*.md，替换 cues/terms 即可迁移到其他学科笔记或评审场景（改 YAML 即可，无需改代码）。

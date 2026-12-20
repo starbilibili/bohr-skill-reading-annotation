@@ -22,6 +22,7 @@ from _vault_common import (
     TAX,
     case_missing_declarations,
     distinct_roots,
+    evaluate_claim_grounding,
     has_placeholder,
     load,
     resolve_skill_root,
@@ -436,11 +437,18 @@ def _validate_overlay_items(edits: Any, by_id: dict[str, Any], acc: ErrorAccumul
             continue
         claim = edit.get("claim", "")
         if not isinstance(claim, str) or not claim.strip():
-            acc.add("EMPTY_CLAIM", "Overlay claim must be a non-empty verbatim substring", path=f"{epath}.claim",
-                    fix_hint="Copy a contiguous verbatim substring from the annotation quote or comment.")
-        elif claim not in ann.get(basis, ""):
-            acc.add("UNGROUNDED_CLAIM", f"Claim is not a contiguous verbatim substring of annotation.{basis}", path=f"{epath}.claim",
-                    fix_hint=f"Claim must appear verbatim inside annotation.{basis} for {aid}.")
+            acc.add("EMPTY_CLAIM", "Overlay claim must be a non-empty verbatim or anchored paraphrase span", path=f"{epath}.claim",
+                    fix_hint="Copy a contiguous verbatim span or supply an anchored paraphrase matching the annotation quote/comment.")
+        else:
+            ok_g, mode_g, _ = evaluate_claim_grounding(
+                claim, ann.get(basis, ""),
+                evidence_anchor=edit.get("evidence_anchor") or edit.get("verbatim_anchor"),
+                claim_id=edit.get("claim_id"),
+                full_annotation_text=(ann.get("quote", "") + " " + ann.get("comment", "")),
+            )
+            if not ok_g:
+                acc.add("UNGROUNDED_CLAIM", f"Claim failed grounding ({mode_g}) against annotation.{basis}", path=f"{epath}.claim",
+                        fix_hint=f"Use a verbatim span or supply evidence_anchor / high-overlap paraphrase for {aid}.")
         expected_sha = ann.get("sha256")
         if "sha256" in edit and edit.get("sha256") != expected_sha:
             acc.add("SHA256_MISMATCH", "Overlay sha256 does not match scanned source sha256", path=f"{epath}.sha256",
@@ -949,6 +957,21 @@ def cmd_audit(ctx: dict[str, Any], args: argparse.Namespace) -> int:
     return 0
 
 
+def _runtime_summary_extras(ctx: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any]:
+    res_path = ctx["output"] / "result.json"
+    brief_path = ctx["output"] / "final_reply_brief.md"
+    brief_txt = brief_path.read_text("utf-8") if brief_path.is_file() else ""
+    jsonl_cnt = sum(1 for d in (ctx["output"], ctx["work"]) if d.is_dir() for p in d.rglob("*.jsonl") if p.is_file())
+    return {
+        "result_json_bytes": res_path.stat().st_size if res_path.is_file() else 0,
+        "contract_errors": gate.get("contract_errors", []),
+        "jsonl_files": jsonl_cnt,
+        "brief_chars": len(brief_txt),
+        "brief_tokens": estimate_tokens(brief_txt) if brief_txt else 0,
+        "brief_preview": brief_txt[:500],
+    }
+
+
 def cmd_status(ctx: dict[str, Any], args: argparse.Namespace) -> int:
     cap = _bounded_cap(args)
     st = ctx["manager"].load() if ctx["manager"].exists() else {"status": "uninitialized", "completed_steps": []}
@@ -967,6 +990,7 @@ def cmd_status(ctx: dict[str, Any], args: argparse.Namespace) -> int:
         "uncomputed_required_fields": diag.get("uncomputed_required_fields", []),
         "missing_declared_items": diag.get("missing_declared_items", []),
         "next_cmd": st.get("next_cmd"),
+        **_runtime_summary_extras(ctx, gate),
     }
     _print_bounded(view, cap)
     return 0
@@ -1073,8 +1097,6 @@ def cmd_run_auto(ctx: dict[str, Any], args: argparse.Namespace) -> int:
 
     st = ctx["manager"].load() if ctx["manager"].exists() else {}
     gate = _load_json_safe(ctx["output"] / "gate_report.json", {})
-    brief_path = ctx["output"] / "final_reply_brief.md"
-    btok = estimate_tokens(brief_path.read_text("utf-8")) if brief_path.is_file() else 0
     _print_bounded({
         "step": "run-auto",
         "ran": ran,
@@ -1083,8 +1105,8 @@ def cmd_run_auto(ctx: dict[str, Any], args: argparse.Namespace) -> int:
         "gate_status": gate.get("status"),
         "gates_passed": gate.get("gates_passed"),
         "gates_total": gate.get("gates_total"),
-        "brief_tokens": btok,
         "completed_steps": st.get("completed_steps", []),
+        **_runtime_summary_extras(ctx, gate),
     }, cap)
     return 0
 

@@ -38,7 +38,7 @@ ADVANCED_2020_KEYS = (
     "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
 )
 RESULT_HARD_MAX_BYTES = 72000
-RESULT_COMPACT_TARGET_BYTES = 56000
+RESULT_COMPACT_TARGET_BYTES = 66500
 INDEX_SINGLE_FILE_MAX_BYTES = 20 * 1024 * 1024
 INDEX_TOTAL_MAX_BYTES = 50 * 1024 * 1024
 INDEX_MAX_FILES = 200
@@ -511,6 +511,46 @@ def _collect_constraints(specs, root=None):
     )
 
 
+def _collect_branch_required(spec, root=None, _seen=None):
+    req_keys = set()
+    if not isinstance(spec, dict):
+        return req_keys
+    _seen = frozenset() if _seen is None else _seen
+    if id(spec) in _seen:
+        return req_keys
+    _seen = _seen | {id(spec)}
+    rroot = root if isinstance(root, dict) else spec
+    if "$ref" in spec and isinstance(spec.get("$ref"), str):
+        try:
+            res = resolve_schema(spec, rroot)
+            if isinstance(res, dict) and res is not spec:
+                req_keys.update(_collect_branch_required(res, rroot, _seen))
+        except ValueError:
+            pass
+    for rk in ("required", "required_fields", "required_keys"):
+        val = spec.get(rk)
+        if isinstance(val, list):
+            req_keys.update(x for x in val if isinstance(x, str))
+    dep_req = spec.get("dependentRequired")
+    if isinstance(dep_req, dict):
+        for deps in dep_req.values():
+            if isinstance(deps, list):
+                req_keys.update(x for x in deps if isinstance(x, str))
+    for ck in ("allOf", "oneOf", "anyOf"):
+        subs = spec.get(ck)
+        if isinstance(subs, list):
+            for sub in subs:
+                req_keys.update(_collect_branch_required(sub, rroot, _seen))
+    for ck in ("if", "then", "else"):
+        if isinstance(spec.get(ck), dict):
+            req_keys.update(_collect_branch_required(spec[ck], rroot, _seen))
+    dep_sch = spec.get("dependentSchemas")
+    if isinstance(dep_sch, dict):
+        for sub in dep_sch.values():
+            req_keys.update(_collect_branch_required(sub, rroot, _seen))
+    return req_keys
+
+
 def _trim_str(s, cap):
     if not isinstance(s, str) or cap <= 0 or len(s) <= cap:
         return s
@@ -519,14 +559,14 @@ def _trim_str(s, cap):
     return s[:cap - 1] + "…"
 
 
-def _slim_anchor(anchor):
+def _slim_anchor(anchor, keep_ctx=True):
     if not isinstance(anchor, dict):
         return anchor
     out = {}
     for k in ("page", "paragraph", "line", "record", "offset", "selector", "native_id", "rect", "citekey", "target", "ocr_confidence"):
         if k in anchor and anchor[k] is not None:
             out[k] = anchor[k]
-    if "context" in anchor and isinstance(anchor["context"], str):
+    if keep_ctx and "context" in anchor and isinstance(anchor["context"], str):
         out["context"] = _trim_str(anchor["context"], 80)
     return out
 
@@ -547,39 +587,211 @@ def _slim_dict_strings(obj, cap, protect_keys=("case_id", "status", "sha256", "i
     return obj
 
 
+def _even_stride_indices(n, limit):
+    if limit <= 0 or n <= 0:
+        return []
+    if n <= limit:
+        return list(range(n))
+    if limit == 1:
+        return [0]
+    chosen = []
+    seen = set()
+    for i in range(limit):
+        idx = int(i * (n - 1) / (limit - 1))
+        if idx not in seen:
+            seen.add(idx)
+            chosen.append(idx)
+    if len(chosen) < limit:
+        for idx in range(n):
+            if idx not in seen:
+                seen.add(idx)
+                chosen.append(idx)
+                if len(chosen) >= limit:
+                    break
+    return sorted(chosen)
+
+
+def _even_stride_indices_items(seq, lim):
+    return [seq[i] for i in _even_stride_indices(len(seq), lim)]
+
+
+def _stratified_sample(items, key, lim):
+    n = len(items)
+    if lim <= 0:
+        return []
+    if n <= lim:
+        return list(items)
+    if key in ("annotations", "note_cards", "cards", "notes"):
+        selected = set()
+        seen_facets = set()
+        seen_docs = set()
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            facets = []
+            for fk in ("type", "basis", "status", "confidence"):
+                fv = item.get(fk)
+                if fv:
+                    facets.append((fk, str(fv)))
+            for tk in ("tags", "topics"):
+                tv = item.get(tk)
+                if isinstance(tv, list):
+                    for tag in tv[:3]:
+                        facets.append((tk, str(tag)))
+            unseen = [f for f in facets if f not in seen_facets]
+            if unseen:
+                selected.add(idx)
+                seen_facets.update(unseen)
+                if item.get("source"):
+                    seen_docs.add(item["source"])
+                if len(selected) >= lim:
+                    break
+        if len(selected) < lim:
+            by_doc = collections.OrderedDict()
+            for idx, item in enumerate(items):
+                if idx in selected:
+                    continue
+                src = item.get("source") if isinstance(item, dict) else ""
+                by_doc.setdefault(src or "", []).append(idx)
+            doc_keys = list(by_doc.keys())
+            rem_slots = lim - len(selected)
+            if doc_keys:
+                unseen_docs = [dk for dk in doc_keys if dk not in seen_docs]
+                ordered_docs = unseen_docs + [dk for dk in doc_keys if dk in seen_docs]
+                if len(ordered_docs) >= rem_slots:
+                    for di in _even_stride_indices(len(ordered_docs), rem_slots):
+                        dk = ordered_docs[di]
+                        if by_doc[dk]:
+                            selected.add(by_doc[dk].pop(0))
+                else:
+                    cursor = 0
+                    while len(selected) < lim and any(by_doc.values()):
+                        dk = ordered_docs[cursor % len(ordered_docs)]
+                        if by_doc[dk]:
+                            selected.add(by_doc[dk].pop(0))
+                        cursor += 1
+        if len(selected) < lim:
+            for idx in _even_stride_indices(n, lim):
+                if idx not in selected:
+                    selected.add(idx)
+                    if len(selected) >= lim:
+                        break
+        return [items[i] for i in sorted(selected)[:lim]]
+    if key in ("documents", "files", "inventory", "manifest", "sources", "evidence"):
+        salient_by_bucket = collections.OrderedDict()
+        by_ext_prefix = collections.OrderedDict()
+        normal = []
+        for idx, item in enumerate(items):
+            pstr = str(item.get("path") or "") if isinstance(item, dict) else ""
+            ext = Path(pstr).suffix.lower() if pstr else ""
+            stem_pref = Path(pstr).name.split("_")[0].split(".")[0].lower() if pstr else ""
+            if isinstance(item, dict) and (
+                item.get("status") not in (None, "ok") or item.get("role") in ("bibliography", "administrative", "control")
+                or ext in (".bib", ".ris", ".bibtex", ".csv", ".tsv", ".pdf", ".docx", ".html", ".tex")
+            ):
+                bkey = (str(item.get("status") or ""), str(item.get("role") or ""), ext)
+                salient_by_bucket.setdefault(bkey, []).append(idx)
+            else:
+                normal.append(idx)
+                by_ext_prefix.setdefault((ext, stem_pref[:6]), []).append(idx)
+        selected = set()
+        salient_cap = max(1, lim // 2) if normal else lim
+        buckets = list(salient_by_bucket.values())
+        cursor = 0
+        while len(selected) < salient_cap and any(buckets):
+            b = buckets[cursor % len(buckets)]
+            if b:
+                selected.add(b.pop(0))
+            cursor += 1
+        # Ensure at least one representative per distinct normal (ext, stem_prefix) bucket
+        for pbucket in by_ext_prefix.values():
+            if len(selected) >= lim:
+                break
+            if pbucket and not any(pi in selected for pi in pbucket):
+                selected.add(pbucket[0])
+        rem = lim - len(selected)
+        rem_normal = [ni for ni in normal if ni not in selected]
+        if rem > 0 and rem_normal:
+            for ni in _even_stride_indices(len(rem_normal), rem):
+                selected.add(rem_normal[ni])
+        if len(selected) < lim:
+            for idx in _even_stride_indices(n, lim):
+                if idx not in selected:
+                    selected.add(idx)
+                    if len(selected) >= lim:
+                        break
+        return [items[i] for i in sorted(selected)[:lim]]
+    if key == "uncertainty":
+        crit = [i for i, x in enumerate(items) if isinstance(x, dict) and x.get("critical")]
+        by_st = collections.OrderedDict()
+        for i, x in enumerate(items):
+            if i in crit:
+                continue
+            st = (x.get("status") or x.get("reason") or "") if isinstance(x, dict) else ""
+            by_st.setdefault(str(st), []).append(i)
+        selected = set(crit[:lim])
+        buckets = list(by_st.values())
+        cursor = 0
+        while len(selected) < lim and any(buckets):
+            b = buckets[cursor % len(buckets)]
+            if b:
+                selected.add(b.pop(0))
+            cursor += 1
+        return [items[i] for i in sorted(selected)[:lim]]
+    if key == "artifacts":
+        core = [i for i, x in enumerate(items) if isinstance(x, str) and ("/" not in x or x.startswith(("_audit/", "_index/")))]
+        rest = [i for i in range(n) if i not in set(core)]
+        core_take = _even_stride_indices(len(core), min(len(core), max(1, lim // 2)))
+        selected = {core[ci] for ci in core_take}
+        rem = lim - len(selected)
+        if rem > 0 and rest:
+            for ri in _even_stride_indices(len(rest), rem):
+                selected.add(rest[ri])
+        return [items[i] for i in sorted(selected)[:lim]]
+    return [items[i] for i in _even_stride_indices(n, lim)]
+
+
 def _slim_item(item, key, item_req, str_cap=160, hit_limit=3):
     if not isinstance(item, dict):
         return _trim_str(item, str_cap) if isinstance(item, str) else item
+    keep_ctx = str_cap >= 130
+    keep_sha = ("sha256" in item_req) or str_cap >= 130
     if key in ("documents", "files", "inventory", "manifest", "sources", "evidence"):
         keep = {"path", "sha256", "status", "role"} | set(item_req)
         out = {k: item[k] for k in keep if k in item}
         if "metadata" in item and isinstance(item["metadata"], dict) and ("metadata" in item_req or str_cap >= 100):
-            meta = {mk: (_trim_str(mv, 80) if isinstance(mv, str) else mv)
+            meta = {mk: (_trim_str(mv, 64) if isinstance(mv, str) else mv)
                     for mk, mv in item["metadata"].items() if mk in ("title", "author", "year", "doi", "citekey")}
             if meta:
                 out["metadata"] = meta
         return out
     if key == "annotations":
-        keep = {"id", "type", "confidence", "source", "sha256"} | set(item_req)
+        keep = {"id", "type", "confidence", "source"} | ({"sha256"} if keep_sha else set()) | set(item_req)
         out = {k: item[k] for k in keep if k in item}
         if "anchor" in item:
-            out["anchor"] = _slim_anchor(item["anchor"])
+            out["anchor"] = _slim_anchor(item["anchor"], keep_ctx=keep_ctx)
         for tk in ("quote", "comment"):
             if tk in item and item[tk] is not None:
                 out[tk] = _trim_str(item[tk], str_cap) if isinstance(item[tk], str) else item[tk]
         if "tags" in item and isinstance(item["tags"], list):
-            out["tags"] = item["tags"][:5]
+            out["tags"] = item["tags"][:3]
         return out
     if key in ("note_cards", "cards", "notes"):
-        keep = {"id", "type", "basis", "status", "confidence", "annotation_id", "source", "sha256"} | set(item_req)
+        keep = {"id", "type", "basis", "status", "confidence", "annotation_id", "source"} | ({"sha256"} if keep_sha else set()) | set(item_req)
+        for optk in ("grounding_mode", "claim_id"):
+            if optk in item and item[optk] is not None:
+                keep.add(optk)
         out = {k: item[k] for k in keep if k in item}
         if "anchor" in item:
-            out["anchor"] = _slim_anchor(item["anchor"])
+            out["anchor"] = _slim_anchor(item["anchor"], keep_ctx=keep_ctx)
         for tk in ("claim", "evidence"):
             if tk in item and item[tk] is not None:
-                out[tk] = _trim_str(item[tk], str_cap) if isinstance(item[tk], str) else item[tk]
+                cap_use = str_cap if tk == "claim" or str_cap >= 90 else min(str_cap, 64)
+                out[tk] = _trim_str(item[tk], cap_use) if isinstance(item[tk], str) else item[tk]
         if "tags" in item and isinstance(item["tags"], list):
-            out["tags"] = item["tags"][:5]
+            out["tags"] = item["tags"][:3]
+        if "topics" in item and isinstance(item["topics"], list) and item["topics"]:
+            out["topics"] = item["topics"][:2]
         return out
     if key in ("retrieval_results", "queries", "answers", "search_results"):
         keep = {"id", "kind", "status"} | set(item_req)
@@ -597,19 +809,19 @@ def _slim_item(item, key, item_req, str_cap=160, hit_limit=3):
                 if not isinstance(h, dict):
                     slim_hits.append(h)
                     continue
-                sh = {hk: h[hk] for hk in ("kind", "source", "id", "sha256", "score") if hk in h}
+                h_keys = ("kind", "source", "id", "score", "sha256") if keep_sha else ("kind", "source", "id", "score")
+                sh = {hk: h[hk] for hk in h_keys if hk in h}
                 if "anchor" in h:
-                    sh["anchor"] = _slim_anchor(h["anchor"])
+                    sh["anchor"] = _slim_anchor(h["anchor"], keep_ctx=False)
                 if "snippet" in h and isinstance(h["snippet"], str):
-                    sh["snippet"] = _trim_str(h["snippet"], min(str_cap, 120))
-                if isinstance(h.get("evidence"), dict):
+                    sh["snippet"] = _trim_str(h["snippet"], min(str_cap, 96))
+                if ("evidence" in item_req or str_cap >= 130) and isinstance(h.get("evidence"), dict):
                     ev = h["evidence"]
-                    sh["evidence"] = {ek: (_trim_str(ev[ek], min(str_cap, 120)) if isinstance(ev[ek], str) else ev[ek])
+                    sh["evidence"] = {ek: (_trim_str(ev[ek], min(str_cap, 96)) if isinstance(ev[ek], str) else ev[ek])
                                       for ek in ("id", "type", "claim", "quote", "comment", "status") if ek in ev}
                 slim_hits.append(sh)
             out["hits"] = slim_hits
         return out
-    # Generic dictionary item
     out = {}
     for k, v in item.items():
         if k in ("records", "text") and k not in item_req:
@@ -617,7 +829,7 @@ def _slim_item(item, key, item_req, str_cap=160, hit_limit=3):
         if k in item_req:
             out[k] = v
         elif isinstance(v, list):
-            out[k] = [_slim_dict_strings(x, min(str_cap, 120)) for x in v[:5]]
+            out[k] = [_slim_dict_strings(x, min(str_cap, 96)) for x in v[:4]]
         elif isinstance(v, str):
             out[k] = _trim_str(v, str_cap)
         else:
@@ -625,7 +837,31 @@ def _slim_item(item, key, item_req, str_cap=160, hit_limit=3):
     return out
 
 
-def _slim_knowledge_graph(kg, k_limit, kg_specs, root, str_cap=140):
+def _stratify_by_key(items, key_fn, lim):
+    if len(items) <= lim:
+        return list(items)
+    by_k = collections.OrderedDict()
+    for idx, it in enumerate(items):
+        by_k.setdefault(key_fn(it), []).append(idx)
+    selected = set()
+    buckets = list(by_k.values())
+    if len(buckets) <= lim:
+        per_bucket = max(1, lim // len(buckets))
+        for b in buckets:
+            for bi in _even_stride_indices(len(b), min(len(b), per_bucket)):
+                selected.add(b[bi])
+                if len(selected) >= lim:
+                    break
+            if len(selected) >= lim:
+                break
+    if len(selected) < lim:
+        flat = [idx for b in buckets for idx in b if idx not in selected]
+        for fi in _even_stride_indices(len(flat), lim - len(selected)):
+            selected.add(flat[fi])
+    return [items[i] for i in sorted(selected)[:lim]]
+
+
+def _slim_knowledge_graph(kg, k_limit, kg_specs, root, str_cap=120):
     if not isinstance(kg, dict):
         return kg
     out = {}
@@ -639,20 +875,29 @@ def _slim_knowledge_graph(kg, k_limit, kg_specs, root, str_cap=140):
     aliases = kg.get("aliases")
     if isinstance(aliases, dict):
         c = _collect_constraints([kg_props["aliases"]] if "aliases" in kg_props else [], root)
-        lim = max(k_limit, c["min_props"])
-        out["aliases"] = dict(sorted(aliases.items())[:lim]) if lim > 0 else {}
+        lim = max(1, k_limit, c["min_props"]) if aliases else 0
+        sorted_aliases = sorted(aliases.items())
+        out["aliases"] = dict(_even_stride_indices_items(sorted_aliases, lim)) if lim > 0 else {}
     for subk in ("edges", "reconciliation", "review_overlay", "versions", "candidates", "unresolved"):
         val = kg.get(subk)
         if not isinstance(val, list):
             continue
         c = _collect_constraints([kg_props[subk]] if subk in kg_props else [], root)
-        lim = max(k_limit, c["min_items"])
+        lim = max(1 if val else 0, k_limit, c["min_items"])
+        if subk == "edges":
+            chosen = _stratify_by_key(val, lambda e: str(e.get("type") or "") if isinstance(e, dict) else "", lim)
+        elif subk == "reconciliation":
+            chosen = _stratify_by_key(val, lambda m: str(m.get("status") or "") if isinstance(m, dict) else "", lim)
+        else:
+            chosen = _even_stride_indices_items(val, lim)
         sliced = []
-        for entry in val[:lim]:
+        for entry in chosen:
             if isinstance(entry, dict):
                 se = _slim_dict_strings(entry, str_cap)
+                if subk == "edges" and se.get("type") == "belongs_to" and isinstance(se.get("basis"), dict):
+                    se["basis"] = _slim_anchor(se["basis"], keep_ctx=False)
                 if subk == "reconciliation" and isinstance(se.get("diff"), dict):
-                    se["diff"] = {dk: _slim_anchor(dv) if isinstance(dv, dict) else dv for dk, dv in se["diff"].items()}
+                    se["diff"] = {dk: _slim_anchor(dv, keep_ctx=False) if isinstance(dv, dict) else dv for dk, dv in se["diff"].items()}
                 sliced.append(se)
             else:
                 sliced.append(entry)
@@ -675,7 +920,7 @@ def _compact_result_to_budget(result, json_schema, props, req_set, is_closed, ro
 
     constraints = {k: _collect_constraints(_resolved_prop_specs(k, props, json_schema, root), root) for k in cur}
 
-    # Stage 1: Drop optional heavy extra mirror keys if present
+    # Stage 1: Drop optional heavy extra mirror keys if present and not required
     for k in sorted((k for k in cur if k in HEAVY_EXTRA_KEYS and k not in req_set),
                     key=lambda x: _json_utf8_bytes(cur[x]), reverse=True):
         trial = dict(cur)
@@ -685,7 +930,7 @@ def _compact_result_to_budget(result, json_schema, props, req_set, is_closed, ro
             if _result_serialized_bytes(cur) <= target_bytes:
                 break
 
-    # Stage 2 & 3: Progressive Top-K compaction across knowledge_graph and list fields
+    # Stage 2 & 3: Balanced stratified representative compaction across knowledge_graph and list fields (never k_limit=0)
     list_priority = [
         "documents", "files", "inventory", "manifest", "directories", "metadata",
         "cards", "notes", "links", "edges", "versions", "version_relations",
@@ -693,13 +938,14 @@ def _compact_result_to_budget(result, json_schema, props, req_set, is_closed, ro
         "annotations", "note_cards", "retrieval_results", "sources", "uncertainty", "artifacts",
     ]
     for k_limit, hit_lim, str_cap in (
-        (12, 3, 160),
-        (8, 2, 140),
-        (5, 2, 120),
-        (3, 1, 100),
-        (2, 1, 80),
-        (1, 1, 60),
-        (0, 1, 48),
+        (48, 1, 110),
+        (36, 1, 100),
+        (28, 1, 90),
+        (24, 1, 84),
+        (18, 1, 72),
+        (12, 1, 60),
+        (6, 1, 44),
+        (1, 1, 24),
     ):
         if _result_serialized_bytes(cur) <= target_bytes:
             break
@@ -709,8 +955,6 @@ def _compact_result_to_budget(result, json_schema, props, req_set, is_closed, ro
             trial["knowledge_graph"] = _slim_knowledge_graph(cur["knowledge_graph"], k_limit, kg_specs, root, str_cap=str_cap)
             if _ok(trial):
                 cur = trial
-        if _result_serialized_bytes(cur) <= target_bytes:
-            break
         other_lists = sorted(
             [k for k, v in cur.items() if isinstance(v, list) and k not in list_priority],
             key=lambda x: _json_utf8_bytes(cur[x]),
@@ -718,29 +962,31 @@ def _compact_result_to_budget(result, json_schema, props, req_set, is_closed, ro
         )
         for k in list_priority + other_lists:
             val = cur.get(k)
-            if not isinstance(val, list):
+            if not isinstance(val, list) or not val:
                 continue
             c = constraints.get(k) or _collect_constraints(_resolved_prop_specs(k, props, json_schema, root), root)
-            lim = max(k_limit, c["min_items"])
-            slimmed = [_slim_item(item, k, c["item_req"], str_cap=str_cap, hit_limit=hit_lim) for item in val[:lim]]
+            if k in ("retrieval_results", "queries", "answers", "search_results") and k_limit >= 14:
+                lim = max(1, min(len(val), max(k_limit, 20)), c["min_items"])
+            else:
+                lim = max(1, k_limit, c["min_items"])
+            sampled = _stratified_sample(val, k, lim)
+            slimmed = [_slim_item(item, k, c["item_req"], str_cap=str_cap, hit_limit=hit_lim) for item in sampled]
             trial = dict(cur)
             trial[k] = slimmed
             if _ok(trial):
                 cur = trial
             elif lim < len(val):
                 trial_raw = dict(cur)
-                trial_raw[k] = val[:lim]
+                trial_raw[k] = sampled
                 if _ok(trial_raw):
                     cur = trial_raw
-            if _result_serialized_bytes(cur) <= target_bytes:
-                break
 
-    # Stage 4: Drop non-required large fields if still over hard max_bytes
+    # Stage 4: Last-resort drop of non-required fields only if still over max_bytes after (1, 1, 24)
     if _result_serialized_bytes(cur) > max_bytes:
         drop_order = [
             k for k in (
-                "artifacts", "uncertainty", "annotations", "retrieval_results",
-                "note_cards", "knowledge_graph", "sources", "changes",
+                "artifacts", "changes", "uncertainty", "retrieval_results",
+                "knowledge_graph", "sources", "annotations", "note_cards",
             ) if k in cur and k not in req_set
         ]
         rest = sorted(
@@ -815,6 +1061,8 @@ def _project_impl(contract, base, extra, overrides, max_bytes=RESULT_HARD_MAX_BY
     props, req, strict = fields(root)
     is_closed = strict or _is_closed_contract(root)
     req_set = set(req)
+    branch_req = _collect_branch_required(root, root)
+    protected_req = req_set | branch_req
     available = {**base, **extra}
     result = {k: v for k, v in base.items() if not strict or k in props}
     full_result = dict(result)
@@ -823,7 +1071,7 @@ def _project_impl(contract, base, extra, overrides, max_bytes=RESULT_HARD_MAX_BY
     for key in props:
         if key in available:
             full_result[key] = available[key]
-            if (not is_closed) and (key not in base) and (key in HEAVY_EXTRA_KEYS) and (key not in req_set):
+            if (not is_closed) and (key not in base) and (key in HEAVY_EXTRA_KEYS) and (key not in protected_req):
                 omitted_extra.append(key)
             else:
                 result[key] = available[key]
@@ -911,6 +1159,15 @@ def _project_impl(contract, base, extra, overrides, max_bytes=RESULT_HARD_MAX_BY
                 restored.append(okey)
         if restored:
             omitted_extra = [k for k in omitted_extra if k not in restored]
+        if proj_errs and omitted_extra:
+            cand_all = dict(result)
+            for okey in omitted_extra:
+                cand_all[okey] = available[okey]
+            cand_all_errs = _validate_projected(cand_all, json_schema, props, root)
+            if len(cand_all_errs) < len(proj_errs):
+                result = cand_all
+                proj_errs = cand_all_errs
+                omitted_extra = []
     for e in proj_errs:
         if e not in errors:
             errors.append(e)
@@ -918,7 +1175,7 @@ def _project_impl(contract, base, extra, overrides, max_bytes=RESULT_HARD_MAX_BY
     did_compact = False
     if max_bytes > 0 and _result_serialized_bytes(result) > max_bytes:
         result, did_compact = _compact_result_to_budget(
-            result, json_schema, props, req_set, is_closed, root, errors, max_bytes=max_bytes
+            result, json_schema, props, protected_req, is_closed, root, errors, max_bytes=max_bytes
         )
     meta = {
         "full_result": full_result,
@@ -1006,8 +1263,16 @@ def gates(scan, v, work, out, queries, mat):
     bad = []
     for c in cards.values():
         a = anns.get(c["annotation_id"])
+        grounded_ok = False
+        if a and c.get("basis") in ("quote", "comment"):
+            grounded_ok, _, _ = evaluate_claim_grounding(
+                c.get("claim"), a[c["basis"]],
+                evidence_anchor=c.get("evidence_anchor"),
+                claim_id=c.get("claim_id"),
+                full_annotation_text=(a.get("quote", "") + " " + a.get("comment", "")),
+            )
         if (not a or not set(NOTE["required"]) <= set(c) or c["basis"] not in ("quote", "comment")
-                or not c["claim"] or c["claim"] not in a[c["basis"]] or c["evidence"] != a[c["basis"]]
+                or not c["claim"] or not grounded_ok or c["evidence"] != a[c["basis"]]
                 or c["type"] not in NOTE["types"] or any(c[k] != a[k] for k in ("source", "sha256", "anchor"))):
             bad.append(c["id"])
     check("grounded_cards", bad)
@@ -1286,7 +1551,7 @@ def pack_fallback(work, out, overrides=None, bootstrap_state=None, reason=None):
     base, extra = contract_sources(scan, v, answers, issues, "partial", artifacts, stats, early=False)
     result, errors, proj_meta = _project_impl(contract, base, extra, overrides or {})
     wrote_full = False
-    if proj_meta["did_compact"] or _result_serialized_bytes(proj_meta["full_result"]) > RESULT_HARD_MAX_BYTES:
+    if proj_meta["did_compact"] or _result_serialized_bytes(proj_meta["full_result"]) > RESULT_HARD_MAX_BYTES or bool(proj_meta["omitted_extra"]):
         wrote_full = _maybe_write_result_full(out, scan["run_id"], proj_meta["full_result"])
     if proj_meta["did_compact"] or proj_meta["omitted_extra"]:
         result = _attach_index_refs(
@@ -1294,9 +1559,10 @@ def pack_fallback(work, out, overrides=None, bootstrap_state=None, reason=None):
             proj_meta["root"], proj_meta["is_closed"], baseline_errors=errors,
         )
     if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
+        fb_req = set(fields(proj_meta["root"])[1]) | _collect_branch_required(proj_meta["root"], proj_meta["root"])
         result, _ = _compact_result_to_budget(
             result, proj_meta["json_schema"], proj_meta["props"],
-            set(fields(proj_meta["root"])[1]), proj_meta["is_closed"],
+            fb_req, proj_meta["is_closed"],
             proj_meta["root"], errors, max_bytes=RESULT_HARD_MAX_BYTES,
         )
     checks[5]["errors"] = errors or ["fallback: 契约投影已落盘，完整门禁未执行"]
@@ -1308,9 +1574,13 @@ def pack_fallback(work, out, overrides=None, bootstrap_state=None, reason=None):
                  result_keys=sorted(result), strict_omitted=strict and "status" not in props)
     write(safe(out, "_audit/validation.json"), audit)
     write_gate_reports(work, out, audit)
-    if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
-        raise ValueError("result.json exceeds " + str(RESULT_HARD_MAX_BYTES) + " bytes: " + str(_result_serialized_bytes(result)))
-    write(safe(out, "result.json"), result)
+    raw_fb_res = dump(result)
+    if len(raw_fb_res.encode("utf-8")) > RESULT_HARD_MAX_BYTES:
+        raise ValueError("result.json exceeds " + str(RESULT_HARD_MAX_BYTES) + " bytes: " + str(len(raw_fb_res.encode("utf-8"))))
+    res_fb_path = safe(out, "result.json")
+    write(res_fb_path, raw_fb_res)
+    if res_fb_path.stat().st_size > RESULT_HARD_MAX_BYTES:
+        raise ValueError("result.json on disk exceeds " + str(RESULT_HARD_MAX_BYTES) + " bytes: " + str(res_fb_path.stat().st_size))
     write(safe(out, "curation_report.md"), render_report(scan, v, answers, audit, artifacts))
     write(safe(out, "final_reply_brief.md"), make_brief(audit, scan, v, answers, out))
     write_partial_diagnostics(work, diagnostics_payload(audit, contract, result, out, stage, blocking, advisory, missing_items))
@@ -1487,6 +1757,10 @@ def pack(work, out, overrides=None, early=False):
                   for a in v["annotations"] if a["confidence"] != "high")
     issues.extend(x for x in graph.get("review_overlay", []) if x["status"] == "ungrounded_rejected")
     issues.extend(graph.get("candidates", []))
+    has_usable_docs = any(
+        r.get("role") != "control" and r.get("status") == "ok" and (r.get("annotations") or (r.get("text") or "").strip())
+        for r in scan["files"]
+    )
     advisory = {"ok", "excluded", "skipped", "ungrounded_rejected", "review_same_work", "orphan_old_version"}
 
     def is_blocking(i):
@@ -1495,6 +1769,15 @@ def pack(work, out, overrides=None, early=False):
             return bool(i.get("critical"))
         if st == "anchor_review" and i.get("confidence") == "medium":
             return False
+        if has_usable_docs and st == "unextractable_scan_layer":
+            return False
+        if has_usable_docs and st == "partial":
+            reasons = i.get("reason") or []
+            if isinstance(reasons, list) and reasons and all(
+                str(r) in ("partial_empty_pages",) or str(r).startswith("decoded_as:") or str(r) in ("frontmatter_skipped", "invalid_ocr_confidence")
+                for r in reasons
+            ):
+                return False
         return st not in advisory
 
     blocking = any(is_blocking(i) for i in issues)
@@ -1542,9 +1825,10 @@ def pack(work, out, overrides=None, early=False):
             proj_meta["root"], proj_meta["is_closed"], baseline_errors=errors,
         )
     if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
+        p_req = set(fields(proj_meta["root"])[1]) | _collect_branch_required(proj_meta["root"], proj_meta["root"])
         result, _ = _compact_result_to_budget(
             result, proj_meta["json_schema"], proj_meta["props"],
-            set(fields(proj_meta["root"])[1]), proj_meta["is_closed"],
+            p_req, proj_meta["is_closed"],
             proj_meta["root"], errors, max_bytes=RESULT_HARD_MAX_BYTES,
         )
     if not early:
@@ -1581,9 +1865,10 @@ def pack(work, out, overrides=None, early=False):
                 proj_meta["root"], proj_meta["is_closed"], baseline_errors=errors,
             )
         if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
+            p_req = set(fields(proj_meta["root"])[1]) | _collect_branch_required(proj_meta["root"], proj_meta["root"])
             result, _ = _compact_result_to_budget(
                 result, proj_meta["json_schema"], proj_meta["props"],
-                set(fields(proj_meta["root"])[1]), proj_meta["is_closed"],
+                p_req, proj_meta["is_closed"],
                 proj_meta["root"], errors, max_bytes=RESULT_HARD_MAX_BYTES,
             )
         audit["result_keys"] = sorted(result)
@@ -1592,9 +1877,13 @@ def pack(work, out, overrides=None, early=False):
     write(safe(out, "_audit/validation.json"), audit)
     write_gate_reports(work, out, audit)
     write(safe(out, "curation_report.md"), report)
-    if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
-        raise ValueError("result.json exceeds " + str(RESULT_HARD_MAX_BYTES) + " bytes: " + str(_result_serialized_bytes(result)))
-    write(safe(out, "result.json"), result)
+    raw_res_txt = dump(result)
+    if len(raw_res_txt.encode("utf-8")) > RESULT_HARD_MAX_BYTES:
+        raise ValueError("result.json exceeds " + str(RESULT_HARD_MAX_BYTES) + " bytes: " + str(len(raw_res_txt.encode("utf-8"))))
+    res_out_path = safe(out, "result.json")
+    write(res_out_path, raw_res_txt)
+    if res_out_path.stat().st_size > RESULT_HARD_MAX_BYTES:
+        raise ValueError("result.json on disk exceeds " + str(RESULT_HARD_MAX_BYTES) + " bytes: " + str(res_out_path.stat().st_size))
     write(safe(out, "final_reply_brief.md"), make_brief(audit, scan, v, answers, out))
     blocking_issues = [i for i in issues if is_blocking(i)]
     advisory_issues = [i for i in issues if not is_blocking(i)]

@@ -68,23 +68,35 @@ def related(cards):
         # Prefer rare concepts. Count all blocked candidates without generating a dense graph.
         n = len(bucket)
         accepted = 0
-        for i,a in enumerate(bucket):
-            if degree[a['id']]>=TAX['max_weak_degree']:
+        dense = n > (TAX['max_weak_degree'] + 1)
+        order = sorted(range(n), key=lambda idx: (degree[bucket[idx]['id']], idx)) if dense else range(n)
+        for i in order:
+            a = bucket[i]
+            if degree[a['id']] >= TAX['max_weak_degree']:
                 continue
-            for j in range(i+1,n):
+            cand_js = [j for j in range(n) if j != i] if dense else range(i + 1, n)
+            if dense:
+                a_terms = set(a['topics'] + a['entities'])
+                cand_js.sort(key=lambda j: (
+                    bucket[j]['source'] == a['source'],
+                    degree[bucket[j]['id']],
+                    -len((a_terms & set(bucket[j]['topics'] + bucket[j]['entities'])) - {term}),
+                    j,
+                ))
+            for j in cand_js:
                 b = bucket[j]
-                pair = (a['id'],b['id'])
-                if pair in used or degree[pair[1]]>=TAX['max_weak_degree']:
+                pair = (a['id'], b['id']) if i < j else (b['id'], a['id'])
+                if pair in used or degree[b['id']] >= TAX['max_weak_degree']:
                     continue
-                if term in TAX['terms'] and len(bucket)>max(3,len(cards)*.65) and not (
-                        set(a['topics']+a['entities']) & set(b['topics']+b['entities']) - {term}):
+                if term in TAX['terms'] and len(bucket) > max(3, len(cards) * .65) and not (
+                        set(a['topics'] + a['entities']) & set(b['topics'] + b['entities']) - {term}):
                     continue
-                edges.append(dict(type='related',source=pair[0],target=pair[1],basis=term,
-                                  evidence=[a['annotation_id'],b['annotation_id']],strength='weak'))
+                edges.append(dict(type='related', source=pair[0], target=pair[1], basis=term,
+                                  evidence=[a['annotation_id'], b['annotation_id']], strength='weak'))
                 used.add(pair)
                 degree.update(pair)
-                accepted+=1
-                if degree[pair[0]]>=TAX['max_weak_degree']:
+                accepted += 1
+                if degree[a['id']] >= TAX['max_weak_degree']:
                     break
         suppressed += n*(n-1)//2-accepted
     return edges,suppressed
@@ -152,9 +164,9 @@ def build(work,overlay=None):
                 if key in citekeys:
                     unresolved.append(dict(reason='duplicate_citekey',key=key,first=citekeys[key],other=basis))
                 citekeys[key]=basis
-            old = pick(d,'old','old_path','old_file','previous_file','previous_version','parent_file','previous','from','supersedes','旧版','旧文件','原文件','前版')
-            new = pick(d,'new','new_path','new_file','current_file','current','to','新版','新文件','现版')
-            target = pick(d,'path','file','filename','file_path','relative_path','文件','文件名','路径','source')
+            old = pick(d,'old','old_path','old_file','previous_file','previous_version','parent_file','previous','from','supersedes','prior_file','prior_version','earlier_file','base_file','original_file','旧版','旧文件','原文件','前版')
+            new = pick(d,'new','new_path','new_file','current_file','current','to','updated_file','revised_file','later_file','successor_file','target_file','新版','新文件','现版')
+            target = pick(d,'path','file','filename','file_path','relative_path','doc_path','document_path','文件','文件名','路径','source')
             if old and (new or target):
                 a,b = locate(old),locate(new or target)
                 if a and b:
@@ -207,15 +219,23 @@ def build(work,overlay=None):
             if (a,b) not in pairs and (b,a) not in pairs:
                 candidates.append(dict(paths=[a,b],basis=key,status='review_same_work'))
     by_id = {a['id']:a for a in annotations}
-    def card(a,kind,claim,basis,status):
+    def card(a,kind,claim,basis,status,extra=None):
         cid = 'c-'+uid(a['id'],kind,claim,basis)
         if cid in existing:
             return
         existing.add(cid)
-        cards.append(dict(id=cid,type=kind,claim=claim,annotation_id=a['id'],anchor=a['anchor'],
-                          evidence=a[basis],basis=basis,status=status,source=a['source'],sha256=a['sha256'],
-                          tags=a['tags'],date=a.get('date'),author=a.get('author'),confidence=a['confidence']))
-        edge('supported_by',cid,a['id'],dict(field=basis,span=claim))
+        obj = dict(id=cid,type=kind,claim=claim,annotation_id=a['id'],anchor=a['anchor'],
+                   evidence=a[basis],basis=basis,status=status,source=a['source'],sha256=a['sha256'],
+                   tags=a['tags'],date=a.get('date'),author=a.get('author'),confidence=a['confidence'])
+        if extra:
+            obj.update({k:v for k,v in extra.items() if v is not None})
+        cards.append(obj)
+        ebasis = dict(field=basis,span=claim)
+        if extra and extra.get('evidence_anchor'):
+            ebasis['evidence_anchor'] = extra['evidence_anchor']
+        if extra and extra.get('grounding_mode'):
+            ebasis['grounding_mode'] = extra['grounding_mode']
+        edge('supported_by',cid,a['id'],ebasis)
     existing = set()
     for a in annotations:
         basis = 'quote' if a['quote'] else 'comment'
@@ -243,12 +263,23 @@ def build(work,overlay=None):
             bases = [b for b in ('quote','comment') if a and a.get(b)]
             basis = raw_basis if isinstance(raw_basis,str) and raw_basis else (bases[0] if len(bases)==1 else 'quote' if raw_basis is None else '')
             kind = edit.get('type')
-            if (not a or kind not in NOTE['types'] or basis not in ('quote','comment') or
-                    not isinstance(claim,str) or not claim.strip() or claim not in a[basis] or
-                    edit.get('sha256',a['sha256'])!=a['sha256']):
-                reviews.append(dict(status='ungrounded_rejected',edit=edit))
+            grounded = False
+            g_mode = ''
+            g_anchor = ''
+            if a and kind in NOTE['types'] and basis in ('quote','comment') and edit.get('sha256',a['sha256'])==a['sha256']:
+                grounded, g_mode, g_anchor = evaluate_claim_grounding(
+                    claim, a[basis],
+                    evidence_anchor=edit.get('evidence_anchor') or edit.get('verbatim_anchor'),
+                    claim_id=edit.get('claim_id'),
+                    full_annotation_text=(a.get('quote','') + ' ' + a.get('comment','')),
+                )
+            if not grounded:
+                reviews.append(dict(status='ungrounded_rejected',reason=g_mode or None,edit=edit))
                 continue
-            card(a,kind,claim,basis,'overlay_excerpt' if basis=='quote' and a['confidence']=='high' else 'needs_review')
+            is_paraphrase = (g_mode == 'paraphrase_anchored')
+            cstatus = ('paraphrase_anchored' if is_paraphrase else 'overlay_excerpt') if (basis=='quote' and a['confidence']=='high') else 'needs_review'
+            extra_meta = {'grounding_mode': g_mode, 'evidence_anchor': g_anchor, 'claim_id': edit.get('claim_id')} if (is_paraphrase or edit.get('claim_id')) else None
+            card(a,kind,claim,basis,cstatus,extra=extra_meta)
             reviews.append(dict(status='accepted',before=a[basis],after=claim,edit=edit))
     weak,suppressed = related(cards)
     graph = dict(edges=links+weak,suppressed_overlinks_count=suppressed,aliases=aliases,versions=versions,
