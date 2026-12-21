@@ -1129,8 +1129,8 @@ def from_rows(rows,issues=None):
         if score is not None:
             a['ocr_review'] = 'below_threshold' if score<ANN['ocr_min'] else 'check_geometry'
         if score is not None:
-            a['confidence'] = 'low' if (score < ANN['ocr_min'] or a['anchor']['target']) else 'high'
-        elif a['anchor']['target'] or (raw is not None and str(raw).strip()):
+            a['confidence'] = 'low' if score < ANN['ocr_min'] else 'high'
+        elif raw is not None and str(raw).strip():
             a['confidence'] = 'low'
         notes.append(a)
     return notes
@@ -1327,6 +1327,11 @@ def verify_curation_numbers(text, counts, quotes=()):
     for q in quotes:
         if isinstance(q, str) and len(q.strip()) >= 3:
             work_txt = work_txt.replace(q, " ")
+            qn = " ".join(q.split())
+            if qn and qn != q:
+                work_txt = work_txt.replace(qn, " ")
+            if len(qn) > 60:
+                work_txt = re.sub(re.escape(qn[:50]) + r"[^\n]*?(?:…|</?td>)", " ", work_txt)
     work_txt = re.sub(r"```.*?```|~~~.*?~~~|`[^`]+`", " ", work_txt, flags=re.S)
     work_txt = CURATION_ANCHOR_RX.sub(" ", work_txt)
     work_txt = re.sub(r"(?<!\d)(\d{4})[-年/](\d{1,2})(?:[-月/](\d{1,2})日?|月)?(?!\d)", " ", work_txt)
@@ -1387,7 +1392,11 @@ def _grounding_tokens(text):
 
 
 def _sig_numbers(text):
-    return set(re.findall(r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?%|\d+\.\d+|\d{2,})(?![A-Za-z0-9_])", str(text or "")))
+    s = str(text or "")
+    nums = set(re.findall(r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?%|\d+\.\d+|\d{2,})(?![A-Za-z0-9_])", s))
+    for m in re.finditer(r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)\s*(?:%|倍|次|个|篇|条|张|份|wt%|mol%|eV|meV|mS|cm|mm|um|μm|nm|mV|V|K|℃|°C|h|min|s|mg|g|kg)(?![A-Za-z0-9_])", s):
+        nums.add(m.group(1))
+    return nums
 
 
 def evaluate_claim_grounding(claim, source_text, *, evidence_anchor=None, claim_id=None, full_annotation_text=None):
@@ -1414,7 +1423,7 @@ def evaluate_claim_grounding(claim, source_text, *, evidence_anchor=None, claim_
     if claim_nums and not claim_nums <= _sig_numbers(src_pool):
         if any(num not in src_pool for num in claim_nums):
             return False, "ungrounded_numeric_claim", ""
-    NEG_POL_RX = re.compile(r"\b(?:not|no|never|cannot|can't|does not|do not|without|fails to|non-causal|neither|nor)\b|并非|不能|尚未|不构成|非因果|未见|无显著", re.I)
+    NEG_POL_RX = re.compile(r"\b(?:not|no|never|cannot|can't|does not|do not|did not|without|fails to|non-causal|neither|nor)\b|未(?!来|知)|没有|无法|未能|并未|不曾|并非|不能|尚未|不构成|非因果|未见|无显著", re.I)
     if bool(NEG_POL_RX.search(claim)) != bool(NEG_POL_RX.search(src_pool)):
         if bool(NEG_POL_RX.search(claim)) or bool(NEG_POL_RX.search(source_text)):
             return False, "negation_mismatch", ""

@@ -407,7 +407,8 @@ def _has_unresolved_template(data: Any) -> str | None:
                 return hit
     elif isinstance(data, dict):
         for k, v in data.items():
-            if str(k).startswith("_"):
+            ks = str(k)
+            if ks.startswith("_") or ks in ("quote", "evidence", "evidence_anchor", "context", "raw_input"):
                 continue
             hit = _has_unresolved_template(v)
             if hit:
@@ -452,7 +453,10 @@ def _validate_overlay_items(edits: Any, by_id: dict[str, Any], acc: ErrorAccumul
                     fix_hint=f"Use one of {allowed_types}.")
         raw_basis = edit.get("basis")
         avail_bases = [b for b in ("quote", "comment") if ann.get(b)]
-        basis = raw_basis if isinstance(raw_basis, str) and raw_basis else (avail_bases[0] if len(avail_bases) == 1 else "quote" if raw_basis is None else "")
+        if isinstance(raw_basis, str) and raw_basis in ("quote", "comment"):
+            basis = raw_basis if (ann.get(raw_basis) or len(avail_bases) != 1) else avail_bases[0]
+        else:
+            basis = avail_bases[0] if len(avail_bases) == 1 else ("quote" if raw_basis is None else "")
         if basis not in ("quote", "comment"):
             acc.add("INVALID_BASIS", f"Invalid basis {raw_basis!r}; allowed: quote, comment", path=f"{epath}.basis",
                     fix_hint="Set basis to quote or comment.")
@@ -788,24 +792,52 @@ def _write_draft_scaffold(work: Path, vault: dict[str, Any], answers: list[dict[
         "",
         "### 2. 核心发现与方法论要点（按卡片回溯）",
     ]
-    for c in cards[:6]:
+    picked_cards = []
+    seen_srcs = set()
+    for c in cards:
+        src = c.get("source")
+        if src not in seen_srcs:
+            picked_cards.append(c)
+            seen_srcs.add(src)
+        if len(picked_cards) >= 6:
+            break
+    if len(picked_cards) < 6:
+        for c in cards:
+            if c not in picked_cards:
+                picked_cards.append(c)
+            if len(picked_cards) >= 6:
+                break
+    for c in picked_cards:
         loc = ", ".join(f"{k}={v}" for k, v in (c.get("anchor") or {}).items() if k in ("page", "line", "paragraph", "record") and v is not None) or "anchor"
-        snip = " ".join(str(c.get('claim','')).split())[:140]
-        if overclaim_guard(snip):
-            snip = "（非因果证明，原文摘述详见对应卡片与锚点）"
+        raw_c = " ".join(str(c.get("claim", "")).split())
+        if len(raw_c) > 140:
+            cut = raw_c[:139].rstrip()
+            m_tail = re.match(r"^(.*\s)\S+$", cut)
+            snip = (m_tail.group(1).rstrip() if m_tail and len(m_tail.group(1)) >= 80 else cut) + "…"
+        else:
+            snip = raw_c
+        if overclaim_guard(snip) or has_placeholder_guard(snip) or _has_unresolved_template(snip):
+            snip = "（原文含待复核或保留标记表述，详见对应卡片与锚点）"
         lines.append(f"- [{c.get('type')}] `{c.get('id')}`（{c.get('source')}@{loc}）：{snip}")
     if not cards:
         lines.append("- 当前语料未抽取到有效批注卡片，已按只读边界保留原始材料清单。")
     lines.extend([
         "",
-        "### 3. 跨版本演化、冲突与未决局限",
+        "### 3. 跨版本演化、冲突与检索问答要点",
         f"- 共识别 {len(graph.get('unresolved', []))} 项未决冲突/异议与 {len(graph.get('candidates', []))} 组同作候选；低置信度或扫描页已隔离标注，待人工原页复查。",
-        "",
     ])
+    for a in answers[:3]:
+        h0 = next(iter(a.get("hits") or []), None)
+        if h0:
+            lines.append(f"- 检索 `{a.get('id')}` 命中 `{h0.get('source')}`（{a.get('status')}），共 {len(a.get('hits') or [])} 条可核验依据。")
+        else:
+            lines.append(f"- 检索 `{a.get('id')}` 未命中（{a.get('status')}），已保留放宽建议。")
+    lines.append("")
     txt = "\n".join(lines)
     write(work / "draft_scaffold.md", txt)
     draft_path = work / "draft.md"
-    init = (not draft_path.is_file()) or ("{{VAULT." in draft_path.read_text("utf-8", errors="replace"))
+    prev_draft = draft_path.read_text("utf-8", errors="replace") if draft_path.is_file() else ""
+    init = (not draft_path.is_file()) or ("{{VAULT." in prev_draft) or prev_draft.startswith("# 阅读批注质性综合草稿\n")
     if init:
         write(draft_path, txt)
     return {"scaffold_written": True, "draft_initialized": init}
@@ -881,7 +913,11 @@ def cmd_reconcile(ctx: dict[str, Any], args: argparse.Namespace) -> int:
             acc.add("QUESTIONS_MISSING", f"Questions file not found: {qp}", path="$.questions",
                     fix_hint="Provide an existing questions JSON path.")
         else:
-            q_source = read_json(qp)
+            try:
+                q_source = read_json(qp)
+            except Exception as exc:
+                acc.add("QUESTIONS_PARSE_ERROR", f"Invalid questions JSON: {exc}", path=str(qp),
+                        fix_hint="Fix JSON syntax in questions file.")
     cleaned_q = _validate_questions_list(q_source, acc) if q_source is not None else []
 
     rebuilt_vault = False
@@ -892,12 +928,27 @@ def cmd_reconcile(ctx: dict[str, Any], args: argparse.Namespace) -> int:
                     fix_hint="Provide an existing review_overlay JSON path.")
         else:
             scan_state = _load_json_safe(ctx["work"] / "scan.json", {})
-            valid_edits = _validate_overlay_items(read_json(ovp), _scan_annotations_map(scan_state), acc)
-            if not acc.has_errors:
-                write_json(ctx["work"] / "overlay_locked.json", valid_edits)
-                bkg.build(ctx["work"], overlay=(ctx["work"] / "overlay_locked.json" if valid_edits else None))
-                mat_mod.materialize(ctx["work"], ctx["output"])
-                rebuilt_vault = True
+            try:
+                ov_raw = read_json(ovp)
+            except Exception as exc:
+                acc.add("OVERLAY_PARSE_ERROR", f"Invalid overlay JSON: {exc}", path=str(ovp),
+                        fix_hint="Fix JSON syntax in review_overlay file.")
+                ov_raw = None
+            if ov_raw is not None:
+                valid_edits = _validate_overlay_items(ov_raw, _scan_annotations_map(scan_state), acc)
+                if not acc.has_errors:
+                    write_json(ctx["work"] / "overlay_locked.json", valid_edits)
+                    bkg.build(ctx["work"], overlay=(ctx["work"] / "overlay_locked.json" if valid_edits else None))
+                    try:
+                        mat_res = mat_mod.materialize(ctx["work"], ctx["output"])
+                        if mat_res.get("failures"):
+                            acc.add("MATERIALIZE_FAILED", f"Materialization failures: {mat_res['failures'][:3]}", path="$O",
+                                    fix_hint="Ensure $O has no conflicting manual edits or re-run in clean $O.")
+                        else:
+                            rebuilt_vault = True
+                    except Exception as exc:
+                        acc.add("MATERIALIZE_FAILED", f"Materialize failed: {exc}", path="$O",
+                                fix_hint="Ensure $O is clean and distinct from $I/$W.")
 
     if acc.has_errors:
         return _fail(ctx, "reconcile", acc, entry_cmd("reconcile", f"--payload \"{payload_path}\""), cap)
@@ -1031,7 +1082,8 @@ def cmd_audit(ctx: dict[str, Any], args: argparse.Namespace) -> int:
 
     internal = audit.get("internal_status", audit.get("status"))
     final_state = "complete" if internal in ("complete", "completed") else "partial"
-    if final_state == "complete" and ("partial" in brief_txt.lower() or "待核验" in brief_txt):
+    brief_head = "\n".join(brief_txt.splitlines()[:2]).lower()
+    if final_state == "complete" and ("(partial)" in brief_head or "状态:partial" in brief_head or "待核验" in brief_txt):
         acc.add("STALE_PARTIAL_IN_BRIEF", "Complete brief contains stale partial/待核验 text", path="$O/final_reply_brief.md",
                 fix_hint="Refresh final_reply_brief.md on complete audit.")
         return _fail(ctx, "audit", acc, entry_cmd("compile"), cap)

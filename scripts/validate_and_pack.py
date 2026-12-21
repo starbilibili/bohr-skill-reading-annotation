@@ -1405,8 +1405,6 @@ def make_brief(audit, scan, v, answers, out):
     reviews = collections.Counter(e["status"] for e in graph.get("review_overlay", []))
     issue0 = next(iter(audit.get("uncertainty", [])), {})
     iss_lbl = str(issue0.get("status") or issue0.get("reason") or "")[:24]
-    if is_complete and "partial" in iss_lbl.lower():
-        iss_lbl = iss_lbl.replace("partial", "scoped")
     mid2 = "精确重复:%d%s; 迁移(exact %d/mig %d/conf %d/orp %d); 抑过连:%d; overlay(%d/%d); 异常:%d%s" % (
         len(aliases), ex_str,
         mig.get("merged_exact", 0), mig.get("migrated_reanchored", 0), mig.get("conflict_preserved", 0),
@@ -1665,7 +1663,16 @@ def render_report(scan, v, answers, audit, artifacts, draft_text=None):
         lines.append(f"- 语料跨文档覆盖 {len({c.get('source') for c in v.get('note_cards', [])})} 份来源文档，卡片分布：" +
                      "、".join(f"{k}({kc.get(k, 0)})" for k in NOTE["types"]) + "。")
         for c in v.get("note_cards", [])[:5]:
-            lines.append(f"- 代表性卡片 `{c.get('id')}`（{c.get('type')} · {c.get('source')}@{location(c.get('anchor', {}))}）：{str(c.get('claim', ''))[:260]}")
+            raw_c = " ".join(str(c.get("claim", "")).split())
+            if len(raw_c) > 260:
+                cut = raw_c[:259].rstrip()
+                m_tail = re.match(r"^(.*\s)\S+$", cut)
+                snip = (m_tail.group(1).rstrip() if m_tail and len(m_tail.group(1)) >= 140 else cut) + "…"
+            else:
+                snip = raw_c
+            if overclaim_guard(snip) or has_placeholder_guard(snip):
+                snip = "（原文含待复核或保留标记表述，详见对应卡片与锚点）"
+            lines.append(f"- 代表性卡片 `{c.get('id')}`（{c.get('type')} · {c.get('source')}@{location(c.get('anchor', {}))}）：{snip}")
         lines.append("")
     counts = collections.Counter((group, x["type"], x["confidence"]) for group, items in
                                  [("批注", v["annotations"]), ("卡片", v["note_cards"])] for x in items)

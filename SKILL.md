@@ -1,6 +1,6 @@
 ---
 name: reading-annotation-knowledge-vault
-description: "Extracts anchored annotations across PDF, DOCX, HTML, Markdown, TeX, and bibliography files; reconciles cross-version highlights; builds grounded note cards and degree-bounded graphs; runs retrieval diagnostics; and verifies rollback using /input, /app/work, /app/output, and skill resources. Use for annotation extraction, version reconciliation, grounded cards, or rollback. Not for live search or scratch OCR."
+description: "Extracts anchored annotations across PDF, DOCX, HTML, Markdown, TeX, and bibliography files; reconciles versions; builds grounded atomic cards and degree-bounded graphs; runs retrieval; and verifies rollback using /input, /app/work, /app/output, and skill resources. Use for annotation extraction, version reconciliation, grounded cards, or rollback. Not for live search or scratch OCR."
 ---
 
 # Reading Annotation & Knowledge Vault
@@ -9,37 +9,25 @@ MIT; Python 3.9+ stdlib only.
 `$I` read-only, `$W` work, `$O` output (disjoint).
 Budget: 64 requests / 900s.
 Turn stdout cap: `<= 3200` chars TOTAL.
-Never read `$S/scripts/*.py` or `$S/examples/*`.
-No `cd`, `set -e`, `cat`, cross-turn vars.
-No `python3 -c` or heredoc on `$W`/`$O`.
-Only write `.json`/`.md`/`.csv`/`.bib` (0 `.jsonl`).
+Never read `$S/scripts/*.py`
+or `$S/examples/*`.
+No `cd`, `set -e`, naked `cat`,
+or cross-turn vars.
+No `python3 -c` or heredoc
+on `$W`/`$O`.
+Write only `.json`/`.md`/`.csv`/`.bib`
+(0 `.jsonl`).
 CLI: `python3 -B "$S/scripts/skill_runner.py"`.
-State: `$W/state.json`; exit 2 -> `fix_hint`.
-Add `--stdlib-only` for isolated parsing.
+Add `--stdlib-only` for
+isolated parsing.
+State: `$W/state.json`;
+exit 2 -> `fix_hint`.
 
-## Three Iron Laws
+## Step 1: Zero-Friction Primary Path (`run-auto`)
 
-1. **No First-Pass Early Exit**:
-   Never stop after 1st `run-auto`
-   plus `brief_preview`.
-   Must run Stage-2 `inspect`
-   and Stage-3 refinement first.
-2. **No Placeholders or Single-Anchor Collapse**:
-   Ban `{{...}}`, `TODO`/`TBD`/`placeholder`/`待填`, `<...>`.
-   Split multi-claim quotes into distinct
-   `claim_id`s with `evidence_anchor`s.
-3. **Qualitative Synthesis & Verified Handoff**:
-   Merge `$W/draft.md` into `$O/curation_report.md`
-   via `compile` + `audit`,
-   then run `inspect --report`.
-   Cite card IDs and `source@anchor`;
-   no raw JSON in reply.
-
-## Stage 1: Bootstrap & Baseline
-
-Each `sh` block bootstraps `$S`, `$I`, `$W`, `$O`
-(with `$(pwd)/skill` and `$(pwd)/input` fallback).
-Keep chained stdout `<= 3200` chars:
+Turn 1 — probe `$S`/`$I`/`$W`/`$O`, run
+`bootstrap`, `inventory`, `plan --emit-skeleton`,
+and read `case.json`/`task.md` (`<= 3200` chars):
 
 ```sh
 export PYTHONDONTWRITEBYTECODE=1
@@ -50,104 +38,116 @@ done
 [ -z "${I:-}" ] && [ ! -d /input ] && [ -d "$(pwd)/input" ] && I="$(pwd)/input" W="${W:-$(pwd)/work}" O="${OUTPUT_DIR:-$(pwd)/output}"
 I="${I:-${INPUT_DIR:-/input}}" W="${W:-${WORK_DIR:-/app/work}}" O="${OUTPUT_DIR:-/app/output}"
 export S I W O; mkdir -p "$W" "$O"
-for c in bootstrap inventory; do python3 -B "$S/scripts/skill_runner.py" "$c" --work "$W" --input "$I" --output "$O" --max-chars 600; done
-python3 -B "$S/scripts/skill_runner.py" plan --work "$W" --emit-skeleton --max-chars 600
-python3 -B "$S/scripts/skill_runner.py" inspect --work "$W" --case --task --max-chars 1000
+for c in bootstrap inventory; do
+  python3 -B "$S/scripts/skill_runner.py" "$c" --work "$W" --input "$I" --output "$O" --max-chars 500
+done
+python3 -B "$S/scripts/skill_runner.py" plan --work "$W" --emit-skeleton --max-chars 500
+python3 -B "$S/scripts/skill_runner.py" inspect --work "$W" --case --task --max-chars 1200
 ```
 
-Turn 2: inspect hints, lock skeleton, run baseline:
-- `inspect --work "$W" --skeleton-hints --max-chars 1200`
-- `plan --work "$W" --plan "$W/plan_skeleton.json"`
-- `run-auto --work "$W" --input "$I" --output "$O" --resume-from execute`
-- Missing `case.json` or `task.md` writes `partial`;
-  missing `$I` exits 2.
-- `case.json["missing"]` blocks `complete`
-  when marked critical.
+Turn 2 — prepend Turn-1 probe header,
+lock skeleton, and run `run-auto` + `status`:
+- `plan --work "$W"`
+  `--plan "$W/plan_skeleton.json"`
+  `--max-chars 500`
+- `run-auto --work "$W"`
+  `--input "$I" --output "$O"`
+  `--resume-from execute`
+  `--max-chars 1000`
+- `status --work "$W"`
+  `--max-chars 1200`
 
-## Stage 2: Targeted Inspection & Carriers
+`run-auto` automatically performs:
+- anchored multi-format extraction,
+- atomic multi-claim splitting,
+- 4-state reconciliation & bounded graph,
+- retrieval (even for 0 questions),
+- stratified `<= 72,000 B` `$O/result.json` +
+  lossless `$O/_index/result_full.json`,
+- 6-section `$O/curation_report.md`,
+- 6-gate audit & `<= 400` tok brief.
 
-Run 1-2 `inspect --work "$W"` views/turn (`--max-chars 1200`):
-- `--annotations --limit 15`
-- `--cards --limit 15`
-- `--conflicts`
-- `--versions`
-- `--questions`
-- `--quarantine`
-- `--entry <relpath>`
-- `--search <term>` (`--offset`)
-- Guide: `$S/references/anchor_and_ocr_guide.md`
+**Fast-Exit Handoff Rule**:
+When `status=complete` and `gates_passed=6/6`
+(no critical missing, contract errors,
+or custom overlay/rehearsal requested),
+**STOP immediately** and reply from
+`brief_preview`:
+status, counts, key card IDs,
+`source@anchor`, reconciliation,
+query answers, gates, and `$O/` paths
+(zero raw JSON; `<= 5-8` cmds / `0` errs).
+
+## Step 2: Conditional Refinement (If Needed)
+
+Run ONLY if `status=partial` (fixable),
+`contract_errors` is non-empty, or `task.md`
+explicitly asks for custom edits/rehearsal.
+Always prepend Turn-1 POSIX probe header;
+never hardcode `/skills/...` or `/app/...` alone.
+
+- **Inspect (`--max-chars 1200`)**:
+  `inspect --work "$W"` with:
+  `--skeleton-hints`, `--contract`,
+  `--annotations --limit 15`,
+  `--cards --limit 15`, `--conflicts`,
+  `--versions`, `--questions`, `--quarantine`,
+  `--entry <relpath>`, `--search <term>`,
+  or `--report`.
+- **3-Tier Cards (`$S/config/note_card_schema.yaml`)**:
+  `extractive` (verbatim high-conf),
+  `paraphrase_anchored` (preserve numbers &
+  negation polarity; zero overclaims),
+  `needs_review` (low-conf or comment).
+  Split multi-claim spans into distinct `claim_id`s
+  with `evidence_anchor`s;
+  ban `TODO`/`TBD`/`placeholder`/`待填`/`{{...}}`.
+- **4-State Reconciliation & Graph**:
+  `merged_exact`, `migrated_reanchored`,
+  `conflict_preserved`, `orphan_old_version`
+  (`$S/references/versioning_and_recovery.md`);
+  weak `related` edges follow
+  `$S/config/taxonomy_and_links.yaml`
+  (`max_weak_degree=6`).
+- **Contract & 6-Section Report**:
+  Put custom/closed values in `$W/payload.json`
+  (`$S/references/output_contract_checklist.md`,
+  never overriding `case_id`/`status`).
+  `curation_report.md` keeps 6 `##` sections:
+  `1 输入与权限`,
+  `2 批注与证据` (merges `$W/draft.md`),
+  `3 版本与重复`,
+  `4 关联与检索`,
+  `5 异常与复核`,
+  `6 交接与恢复`;
+  0 raw JSON, prose counts aligned.
+- **Refinement Sequence** (with probe header):
+  `reconcile --work "$W"`
+  `--payload "$W/payload.json"`
+  `--review-overlay "$W/review_overlay.json"`
+  `--questions "$W/questions.json"`
+  `--max-chars 650`
+  -> `compile --work "$W"`
+  `--draft-report "$W/draft.md"`
+  -> `audit --work "$W"`
+  -> `status --work "$W"`.
+
+## Step 3: Carriers, Boundaries & Recovery
+
+Guide: `$S/references/anchor_and_ocr_guide.md`.
 
 |Carrier|Checks|
 |---|---|
-|PDF|pages, `/Rotate`, QuadPoints/Rect, columns, Info/XMP, pre-Ref DOI|
+|PDF|pages, `/Rotate`, QuadPoints/Rect, columns, XObjects, Info/XMP, pre-Ref DOI|
 |DOCX|paragraph, offset, `comments.xml` range, reviewer vs body|
 |HTML/XML|inline text, `<mark>`, `<blockquote>`, styled `<span>`|
 |MD/TeX|multi-line marks, callouts/footnotes, nested `\hl`, `\footnote`|
-|BibTeX/CSL|`citekey`, `@string`/months, `file`, CSL, `ocr_confidence`|
+|BibTeX/CSL|`citekey`, `@string`/months, `file`, CSL dates, `ocr_confidence`|
 
-## Stage 3: Overlay, Draft & Audit
-
-Refine from Stage-2 findings before final compile:
-- **Overlay (`$W/review_overlay.json`)**:
-  JSON list of
-  `{"annotation_id":"...","type":"finding","basis":"quote","claim":"...","evidence_anchor":"...","claim_id":"C1","reason":"..."}`
-  Preserve negations and numbers;
-  avoid overclaims;
-  see `$S/config/note_card_schema.yaml`.
-- **Graph & Queries (`$W/questions.json`)**:
-  Check 4-state reconciliation
-  (`$S/references/versioning_and_recovery.md`):
-  `merged_exact`,
-  `migrated_reanchored`,
-  `conflict_preserved`,
-  `orphan_old_version`.
-  Enforce `$S/config/taxonomy_and_links.yaml`
-  (`max_weak_degree=6`).
-  Run retrieval even for 0 questions;
-  relax 1 item per `suggested_relaxations`.
-- **Draft (`$W/draft.md`)**:
-  Write cross-doc synthesis,
-  conflict narrative,
-  query answers,
-  and caveats
-  citing card IDs.
-  Over 72 KB stratifies
-  `$O/result.json` +
-  `$O/_index/result_full.json`
-  (`$S/references/output_contract_checklist.md`).
-
-Turn N (using same bootstrap header, stdout `<= 3200`):
-- `reconcile --work "$W" --review-overlay "$W/review_overlay.json"`
-  `--questions "$W/questions.json" --max-chars 650`
-- `compile --work "$W" --draft-report "$W/draft.md" --max-chars 650`
-- `audit --work "$W" --max-chars 650`
-- `status --work "$W" --max-chars 650`
-- `inspect --work "$W" --report --max-chars 1800`
-
-## Stage 4: Rollback & Handoff
-
-- Pass `--review-overlay` and `--questions`
-  when edited;
-  `compile`/`audit` auto-merge `$W/draft.md`.
-- Confirm `status=complete`
-  and `6/6` gates passed.
-- Spot-check 1 hit round-trip:
-  `hit -> card_id ->`
-  `annotation_id -> source@anchor`.
-- Rollback rehearsal only on isolated `$R`:
-  `execute --recovery-dir "$R"`
-  `--dry-run-rollback`
-  (never touch `$I`, `$W`, or `$O`).
-- Final reply synthesizes `$O/curation_report.md`,
-  `inspect --questions`,
-  and `$O/final_reply_brief.md`:
-  state status,
-  counts,
-  key card IDs,
-  `source@anchor`,
-  reconciliation,
-  query answers,
-  and limits.
-- On exit 2,
-  keep `library/` and `_index/` intact;
-  report `$W/partial_diagnostics.json`.
+|Boundary|Handling & Output Integrity|
+|---|---|
+|No `case.json`/`task.md`|Writes `partial` (`$W/partial_diagnostics.json`); missing `$I` exits 2|
+|`case.json["missing"]`|Logged in `uncertainty`; critical items block `complete`|
+|Scan / unreadable dir|Keeps `$O/library/` & `$O/_index/`; isolated scans in mixed corpora pass|
+|Rollback rehearsal|Isolated `$R`: `execute --recovery-dir "$R" --dry-run-rollback`|
+|Self-check|`python3 -B "$S/scripts/self_check.py"` (`-S ... --stdlib-only`)|

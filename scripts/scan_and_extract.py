@@ -169,7 +169,7 @@ def emit_skeletons(work, scan_state, case_data):
             review_overlay_item=dict(
                 annotation_id="<annotation_id_from_hints>",
                 type="method",
-                basis="quote",
+                basis="quote_or_comment",
                 claim="<verbatim_contiguous_span_from_quote_or_comment>",
                 reason="Refined claim anchored to source span",
             ),

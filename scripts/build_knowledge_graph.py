@@ -240,7 +240,7 @@ def build(work,overlay=None):
         edge('supported_by',cid,a['id'],ebasis)
     existing = set()
     def _atomic_sentences(txt):
-        parts = [s.strip() for s in re.split(r'(?<=[.!?。！？])\s+|\n+', str(txt or '')) if len(s.strip()) >= 24]
+        parts = [s.strip() for s in re.split(r'(?<![0-9])(?<=[.!?])\s+|(?<=[。！？；])\s*|\n+', str(txt or '')) if len(s.strip()) >= 18]
         return parts if len(parts) >= 2 else []
 
     for a in annotations:
