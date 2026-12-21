@@ -1205,6 +1205,7 @@ def build_parser() -> argparse.ArgumentParser:
     ins.add_argument("--offset", type=int, default=0)
     ins.add_argument("--limit", type=int, default=25)
     ins.add_argument("--cursor")
+    ins.add_argument("--cols")
 
     pl = sub.add_parser("plan", help="Emit skeletons or validate/lock plan + overlay + questions")
     add_common(pl)
