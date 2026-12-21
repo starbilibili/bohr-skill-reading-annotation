@@ -393,6 +393,28 @@ def cmd_inspect(ctx: dict[str, Any], args: argparse.Namespace) -> int:
     return _emit_page(ctx, args, rows or ["empty_inventory"], "--summary")
 
 
+TEMPLATE_MARKER_RX = re.compile(r"\{\{[^{}]+\}\}|<(?:annotation_id_from_hints|verbatim_[a-z_]+|custom_field)>")
+
+
+def _has_unresolved_template(data: Any) -> str | None:
+    if isinstance(data, str):
+        m = TEMPLATE_MARKER_RX.search(data)
+        return m.group(0) if m else None
+    if isinstance(data, list):
+        for item in data:
+            hit = _has_unresolved_template(item)
+            if hit:
+                return hit
+    elif isinstance(data, dict):
+        for k, v in data.items():
+            if str(k).startswith("_"):
+                continue
+            hit = _has_unresolved_template(v)
+            if hit:
+                return hit
+    return None
+
+
 def _validate_overlay_items(edits: Any, by_id: dict[str, Any], acc: ErrorAccumulator, path_prefix: str = "$.review_overlay") -> list[dict[str, Any]]:
     if edits is None:
         return []
@@ -413,7 +435,7 @@ def _validate_overlay_items(edits: Any, by_id: dict[str, Any], acc: ErrorAccumul
         semantic = [edit.get(k) for k in ("type", "basis", "claim", "reason")]
         if all(v is None or (isinstance(v, str) and not v.strip()) for v in semantic):
             continue
-        ph = has_placeholder_guard(edit)
+        ph = has_placeholder_guard(edit) or _has_unresolved_template(edit)
         if ph or has_placeholder(edit):
             acc.add("PLACEHOLDER_IN_OVERLAY", f"Disallowed placeholder token in overlay entry: {ph or edit}", path=epath,
                     fix_hint="Replace TODO/TBD/PLACEHOLDER/待填 with a contiguous verbatim span from annotation[basis].")
@@ -487,7 +509,7 @@ def _validate_questions_list(raw_q: Any, acc: ErrorAccumulator, path_prefix: str
             acc.add("EMPTY_QUESTION", "Question text and kind are both empty", path=qpath,
                     fix_hint="Keep original question text or remove empty row.")
             continue
-        if has_placeholder_guard(item) or has_placeholder(item):
+        if has_placeholder_guard(item) or has_placeholder(item) or _has_unresolved_template(item):
             acc.add("PLACEHOLDER_IN_QUESTION", "Placeholder token in question entry", path=qpath,
                     fix_hint="Remove TODO/TBD/PLACEHOLDER/待填 from question entry.")
             continue
@@ -540,7 +562,7 @@ def cmd_plan(ctx: dict[str, Any], args: argparse.Namespace) -> int:
                 fix_hint="Use structure from $W/plan_skeleton.json.")
         return _fail(ctx, "plan", acc, entry_cmd("plan", "--emit-skeleton"), cap)
 
-    ph = has_placeholder_guard(plan_obj)
+    ph = has_placeholder_guard(plan_obj) or _has_unresolved_template(plan_obj)
     if ph or has_placeholder(plan_obj):
         acc.add("PLACEHOLDER_IN_PLAN", "Disallowed placeholder token(s) in plan: " + str(ph or "placeholder"), path="$",
                 fix_hint="Remove all TODO/TBD/PLACEHOLDER/待填 tokens from plan.")
@@ -585,14 +607,17 @@ def cmd_plan(ctx: dict[str, Any], args: argparse.Namespace) -> int:
     locked["review_overlay"] = valid_edits
     locked["questions"] = cleaned_q
     write_json(ctx["work"] / "plan_locked.json", locked)
+    is_skeleton_plan = (plan_file.name == "plan_skeleton.json" and not getattr(args, "review_overlay", None) and not getattr(args, "questions", None))
     if valid_edits:
         write_json(ctx["work"] / "overlay_locked.json", valid_edits)
-    elif (ctx["work"] / "overlay_locked.json").is_file():
-        (ctx["work"] / "overlay_locked.json").unlink()
+    elif not is_skeleton_plan and isinstance(plan_obj.get("review_overlay"), list) and not plan_obj.get("review_overlay") and getattr(args, "reuse_plan", False) is False and plan_file.name == "plan.json":
+        if (ctx["work"] / "overlay_locked.json").is_file():
+            (ctx["work"] / "overlay_locked.json").unlink()
     if cleaned_q:
         write_json(ctx["work"] / "questions_locked.json", {"questions": cleaned_q})
-    elif (ctx["work"] / "questions_locked.json").is_file():
-        (ctx["work"] / "questions_locked.json").unlink()
+    elif not is_skeleton_plan and isinstance(plan_obj.get("questions"), list) and not plan_obj.get("questions") and getattr(args, "reuse_plan", False) is False and plan_file.name == "plan.json":
+        if (ctx["work"] / "questions_locked.json").is_file():
+            (ctx["work"] / "questions_locked.json").unlink()
 
     next_cmd = entry_cmd("execute")
     ctx["manager"].record_step_ok("plan", artifacts={"plan_locked": "plan_locked.json"}, next_cmd=next_cmd)
@@ -668,7 +693,7 @@ def cmd_execute(ctx: dict[str, Any], args: argparse.Namespace) -> int:
         rdir = Path(args.recovery_dir)
         try:
             separate(ctx["input"], ctx["work"], ctx["output"], rdir)
-            mat_mod.materialize(ctx["work"], rdir, no_copy=no_copy)
+            mat_mod.materialize(ctx["work"], rdir, no_copy=no_copy, record_manifest=False)
             dry_rb = mat_mod.rollback(rdir, verify=True, dry_run=bool(getattr(args, "dry_run_rollback", False)))
         except Exception as exc:
             acc.add("RECOVERY_DIR_INVALID", f"Recovery rehearsal blocked: {exc}", path=str(rdir),
@@ -700,19 +725,45 @@ def cmd_execute(ctx: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def _write_draft_scaffold(work: Path, vault: dict[str, Any], answers: list[dict[str, Any]]) -> dict[str, Any]:
+    docs = vault.get("documents", [])
+    anns = vault.get("annotations", [])
+    cards = vault.get("note_cards", [])
+    graph = vault.get("knowledge_graph", {})
+    aliases = graph.get("aliases", {})
+    versions = graph.get("versions", [])
+    recons = graph.get("reconciliation", [])
+    kinds = collections.Counter(c.get("type", "reusable_point") for c in cards)
+    kind_str = " / ".join(f"{k}:{kinds.get(k, 0)}" for k in NOTE["types"])
+    mig = collections.Counter(m.get("status", "") for m in recons)
+    matched_q = sum(1 for a in answers if a.get("hits"))
     lines = [
-        "# 阅读批注整理草稿",
+        "# 阅读批注质性综合草稿",
         "",
-        "## 摘要与边界",
-        "- 盘点文档 {{VAULT.documents}} 份，批注 {{VAULT.annotations}} 条，卡片 {{VAULT.note_cards}} 张。",
-        "- 精确重复 {{VAULT.aliases}} 份，版本边 {{VAULT.versions}} 条，检索问答 {{VAULT.queries}} 条。",
-        "- 本草稿仅基于受控本地输入材料归纳，不构成外部检索完整性或因果证明。",
+        "### 1. 语料概览与证据边界",
+        f"- 实盘文档 {len(docs)} 份，提取批注 {len(anns)} 条，生成证据卡片 {len(cards)} 张（{kind_str}）。",
+        f"- 精确重复 {len(aliases)} 处，版本演进边 {len(versions)} 条（exact={mig.get('merged_exact',0)}, migrated={mig.get('migrated_reanchored',0)}, conflict={mig.get('conflict_preserved',0)}, orphan={mig.get('orphan_old_version',0)}），检索问答命中 {matched_q}/{len(answers)} 题。",
+        "- 本草稿严格基于本地受控输入材料的逐字/锚定片段归纳，不构成外部检索完整性或因果关系证明。",
         "",
+        "### 2. 核心发现与方法论要点（按卡片回溯）",
     ]
+    for c in cards[:6]:
+        loc = ", ".join(f"{k}={v}" for k, v in (c.get("anchor") or {}).items() if k in ("page", "line", "paragraph", "record") and v is not None) or "anchor"
+        snip = " ".join(str(c.get('claim','')).split())[:140]
+        if overclaim_guard(snip):
+            snip = "（非因果证明，原文摘述详见对应卡片与锚点）"
+        lines.append(f"- [{c.get('type')}] `{c.get('id')}`（{c.get('source')}@{loc}）：{snip}")
+    if not cards:
+        lines.append("- 当前语料未抽取到有效批注卡片，已按只读边界保留原始材料清单。")
+    lines.extend([
+        "",
+        "### 3. 跨版本演化、冲突与未决局限",
+        f"- 共识别 {len(graph.get('unresolved', []))} 项未决冲突/异议与 {len(graph.get('candidates', []))} 组同作候选；低置信度或扫描页已隔离标注，待人工原页复查。",
+        "",
+    ])
     txt = "\n".join(lines)
     write(work / "draft_scaffold.md", txt)
     draft_path = work / "draft.md"
-    init = not draft_path.is_file()
+    init = (not draft_path.is_file()) or ("{{VAULT." in draft_path.read_text("utf-8", errors="replace"))
     if init:
         write(draft_path, txt)
     return {"scaffold_written": True, "draft_initialized": init}
@@ -758,7 +809,7 @@ def cmd_reconcile(ctx: dict[str, Any], args: argparse.Namespace) -> int:
                 fix_hint="Follow $W/payload_skeleton.json structure.")
         return _fail(ctx, "reconcile", acc, entry_cmd("reconcile", "--scaffold-draft"), cap)
 
-    ph = has_placeholder_guard(payload)
+    ph = has_placeholder_guard(payload) or _has_unresolved_template(payload)
     if ph or has_placeholder(payload):
         acc.add("PLACEHOLDER_IN_PAYLOAD", "Disallowed placeholder token(s) in payload: " + str(ph or "placeholder"), path="$",
                 fix_hint="Remove TODO/TBD/PLACEHOLDER/待填 tokens from payload.")
@@ -791,6 +842,7 @@ def cmd_reconcile(ctx: dict[str, Any], args: argparse.Namespace) -> int:
             q_source = read_json(qp)
     cleaned_q = _validate_questions_list(q_source, acc) if q_source is not None else []
 
+    rebuilt_vault = False
     if getattr(args, "review_overlay", None):
         ovp = Path(args.review_overlay)
         if not ovp.is_file():
@@ -803,6 +855,7 @@ def cmd_reconcile(ctx: dict[str, Any], args: argparse.Namespace) -> int:
                 write_json(ctx["work"] / "overlay_locked.json", valid_edits)
                 bkg.build(ctx["work"], overlay=(ctx["work"] / "overlay_locked.json" if valid_edits else None))
                 mat_mod.materialize(ctx["work"], ctx["output"])
+                rebuilt_vault = True
 
     if acc.has_errors:
         return _fail(ctx, "reconcile", acc, entry_cmd("reconcile", f"--payload \"{payload_path}\""), cap)
@@ -810,8 +863,10 @@ def cmd_reconcile(ctx: dict[str, Any], args: argparse.Namespace) -> int:
     if q_source is not None and (getattr(args, "questions", None) or cleaned_q):
         write_json(ctx["work"] / "questions_locked.json", {"questions": cleaned_q})
         qv.run(ctx["work"], requests=qv.load_requests(ctx["work"] / "questions_locked.json"), limit=20, save=True)
-    elif not (ctx["work"] / "queries.json").is_file():
-        qv.run(ctx["work"], requests=None, limit=20, save=True)
+    elif rebuilt_vault or not (ctx["work"] / "queries.json").is_file():
+        qlock = ctx["work"] / "questions_locked.json"
+        reqs = qv.load_requests(qlock) if qlock.is_file() and _load_json_safe(qlock, {}).get("questions") else None
+        qv.run(ctx["work"], requests=reqs, limit=20, save=True)
 
     write_json(ctx["work"] / "reconciled_payload.json", payload)
     next_cmd = entry_cmd("compile")
@@ -842,10 +897,10 @@ def cmd_compile(ctx: dict[str, Any], args: argparse.Namespace) -> int:
     draft_path = Path(args.draft_report) if getattr(args, "draft_report", None) else (ctx["work"] / "draft.md")
     if draft_path.is_file():
         dtext = draft_path.read_text("utf-8", errors="replace")
-        ph = has_placeholder_guard(dtext)
+        ph = has_placeholder_guard(dtext) or _has_unresolved_template(dtext)
         if ph:
             acc.add("PLACEHOLDER_IN_DRAFT", f"Disallowed placeholder in draft: {ph}", path=str(draft_path),
-                    fix_hint="Remove TODO/TBD/PLACEHOLDER tokens from draft.md.")
+                    fix_hint="Remove TODO/TBD/PLACEHOLDER or unresolved {{...}} tokens from draft.md.")
         oc = overclaim_guard(dtext)
         if oc:
             acc.add("OVERCLAIM_IN_DRAFT", f"Unqualified overclaim in draft: {oc}", path=str(draft_path),
@@ -855,7 +910,7 @@ def cmd_compile(ctx: dict[str, Any], args: argparse.Namespace) -> int:
 
     try:
         overrides = _collect_overrides(ctx, args)
-        audit = vap.pack(ctx["work"], ctx["output"], overrides=overrides, early=early)
+        audit = vap.pack(ctx["work"], ctx["output"], overrides=overrides, early=early, draft_path=draft_path if draft_path.is_file() else None)
     except Exception as exc:
         acc.add("COMPILE_FAILED", f"validate_and_pack failed: {exc}", path="$O",
                 fix_hint="Ensure scan, vault, materialization, and queries exist before compile.")
@@ -883,7 +938,8 @@ def cmd_audit(ctx: dict[str, Any], args: argparse.Namespace) -> int:
     acc = ErrorAccumulator("audit")
     try:
         overrides = _collect_overrides(ctx, args)
-        audit = vap.pack(ctx["work"], ctx["output"], overrides=overrides, early=False)
+        draft_p = Path(args.draft_report) if getattr(args, "draft_report", None) else (ctx["work"] / "draft.md")
+        audit = vap.pack(ctx["work"], ctx["output"], overrides=overrides, early=False, draft_path=draft_p if draft_p.is_file() else None)
     except Exception as exc:
         acc.add("AUDIT_PACK_FAILED", f"audit pack failed: {exc}", path="$O",
                 fix_hint="Re-run execute and compile before audit.")
@@ -1182,6 +1238,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     aud = sub.add_parser("audit", help="Run 6 domain gates + Card A honesty/redline audit and sync state")
     add_common(aud)
+    aud.add_argument("--draft-report", type=Path)
     aud.add_argument("--projection")
 
     st = sub.add_parser("status", help="Show single-screen state, gate, and diagnostics snapshot")

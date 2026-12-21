@@ -387,11 +387,24 @@ def pdf_lines(stream, maps):
             if op == 'T*':
                 continue
             cmap = maps.get(font,{})
+            cmap_lens = sorted({len(k) for k in cmap}, reverse=True) if cmap else []
             def decode(raw):
                 if not cmap:
                     return pdfstr(raw)
-                n = len(next(iter(cmap)))
-                return ''.join(cmap.get(raw[i:i+n], '�') for i in range(0,len(raw),n))
+                out, i = [], 0
+                while i < len(raw):
+                    hit = False
+                    for n in cmap_lens:
+                        if i + n <= len(raw) and raw[i:i+n] in cmap:
+                            out.append(cmap[raw[i:i+n]])
+                            i += n
+                            hit = True
+                            break
+                    if not hit:
+                        step = cmap_lens[-1] if (cmap_lens and i + cmap_lens[-1] <= len(raw)) else 1
+                        out.append('�')
+                        i += step
+                return ''.join(out)
             s = ''.join(decode(v) if isinstance(v,bytes) else (' ' if v < -120 else '')
                         for v in (args[-1] if op == 'TJ' else [args[-1]]))
             width = sx*size*sum(1 if ord(c)>255 else .5 for c in s)
@@ -404,15 +417,41 @@ def pdf_lines(stream, maps):
 
 def ordered(spans, width):
     rows = sorted(spans, key=lambda s: (-round(s[1],1),s[0]))
+    c1 = [s for s in rows if s[0] < width*.30 and s[0]+s[3] <= width*.36]
+    c2 = [s for s in rows if width*.32 <= s[0] < width*.64 and s[0]+s[3] <= width*.69]
+    c3 = [s for s in rows if s[0] >= width*.66]
+    if min(len(c1),len(c2),len(c3)) >= 2 and max(min(s[1] for s in col) for col in (c1,c2,c3)) <= min(
+            max(s[1] for s in col) for col in (c1,c2,c3)):
+        top = max(s[1] for s in c2+c3)
+        used = set(map(id, c1+c2+c3))
+        return ([s for s in rows if s[1]>top] + [s for s in c1 if s[1]<=top] +
+                [s for s in c2 if s[1]<=top] + [s for s in c3 if s[1]<=top] +
+                [s for s in rows if id(s) not in used and s[1]<=top]), True
     left = [s for s in rows if s[0] < width*.45 and s[0]+s[3] <= width*.54]
     right = [s for s in rows if s[0] >= width*.48]
     if min(len(left),len(right)) >= 2 and max(min(s[1] for s in col) for col in (left,right)) <= min(
             max(s[1] for s in col) for col in (left,right)):
         top = max(s[1] for s in right)
-        bottom = min(s[1] for s in left+right)
         return ([s for s in rows if s[1]>top] + [s for s in left if s[1]<=top] +
                 [s for s in right] + [s for s in rows if s not in left+right and s[1]<=top]), True
     return rows, False
+
+
+def _join_visual_lines(rows):
+    if not rows:
+        return ""
+    lines, cur, cur_y = [], [], None
+    for s in rows:
+        if cur_y is None or abs(s[1] - cur_y) <= 2.5:
+            cur.append(s[2])
+            if cur_y is None:
+                cur_y = s[1]
+        else:
+            lines.append(" ".join(cur))
+            cur, cur_y = [s[2]], s[1]
+    if cur:
+        lines.append(" ".join(cur))
+    return "\n".join(lines)
 
 
 def cmap_for(data):
@@ -497,9 +536,39 @@ def supplement_pdf(data,path,pages,marks,issues,has_content):
     return backend
 
 
+def _unpredict_png(raw, cols, colors=1, bpc=8):
+    bpp = max(1, (colors * bpc + 7) // 8)
+    stride = cols * bpp + 1
+    if cols <= 0 or len(raw) < stride or len(raw) % stride != 0:
+        return raw
+    out = bytearray()
+    prev = bytearray(cols * bpp)
+    for off in range(0, len(raw), stride):
+        ftype = raw[off]
+        row = bytearray(raw[off + 1 : off + stride])
+        for i in range(len(row)):
+            a = row[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if ftype == 1:
+                row[i] = (row[i] + a) & 0xFF
+            elif ftype == 2:
+                row[i] = (row[i] + b) & 0xFF
+            elif ftype == 3:
+                row[i] = (row[i] + ((a + b) >> 1)) & 0xFF
+            elif ftype == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        out.extend(row)
+        prev = row
+    return bytes(out)
+
+
 def parse_pdf(data, path, stdlib):
     stdlib = bool(stdlib) or os.environ.get('S4_STDLIB_ONLY') == '1'
-    if b'%PDF-' not in data[:1024] or b'%%EOF' not in data[-2048:]:
+    if b'%PDF-' not in data[:1024] or b'%%EOF' not in data[-8192:]:
         raise ValueError('truncated_pdf')
     if re.search(rb'/Encrypt\s+(?:\d+\s+\d+\s+R\b|<<)',data):
         raise ValueError('encrypted_pdf')
@@ -538,6 +607,13 @@ def parse_pdf(data, path, stdlib):
                         raw=bytes.fromhex(raw.strip().rstrip(b'>').decode('ascii'))
                     elif filt in ('/FlateDecode','/Fl'):
                         raw=zlib.decompress(raw)
+                        dp = dictionary(obj.get('/DecodeParms')) if isinstance(obj,dict) else {}
+                        pred = int(dp.get('/Predictor',1)) if isinstance(dp.get('/Predictor'),(int,float)) else 1
+                        if pred >= 10:
+                            cols = int(dp.get('/Columns',1)) if isinstance(dp.get('/Columns'),(int,float)) else 1
+                            colors = int(dp.get('/Colors',1)) if isinstance(dp.get('/Colors'),(int,float)) else 1
+                            bpc = int(dp.get('/BitsPerComponent',8)) if isinstance(dp.get('/BitsPerComponent'),(int,float)) else 8
+                            raw = _unpredict_png(raw, cols, colors, bpc)
                     else:
                         raise ValueError('unsupported PDF filter')
             except (ValueError,zlib.error):
@@ -613,6 +689,35 @@ def parse_pdf(data, path, stdlib):
                     issues.append('unsupported_cmap')
             elif font.get('/Subtype')=='/Type0':
                 issues.append('missing_cmap')
+        def _collect_form_xobjects(res_dict, page_spans, page_maps, depth=0, seen_xo=None):
+            nonlocal has_content
+            if depth > 5 or not isinstance(res_dict, dict):
+                return
+            seen_xo = set() if seen_xo is None else seen_xo
+            for xname, xref in dictionary(res_dict.get('/XObject')).items():
+                if not isinstance(xref, tuple) or xref[0] in seen_xo:
+                    continue
+                xobj = dictionary(xref)
+                if xobj.get('/Subtype') != '/Form' or xref[0] not in streams:
+                    continue
+                seen_xo.add(xref[0])
+                xres = dictionary(xobj.get('/Resources')) or res_dict
+                xmaps = dict(page_maps)
+                for fn, fref in dictionary(xres.get('/Font')).items():
+                    fobj = dictionary(fref)
+                    to = fobj.get('/ToUnicode')
+                    if isinstance(to, tuple) and to[0] in streams:
+                        try:
+                            xmaps[fn] = cmap_for(streams[to[0]])
+                        except Exception:
+                            pass
+                try:
+                    has_content |= bool(streams[xref[0]].strip())
+                    page_spans.extend(pdf_lines(streams[xref[0]], xmaps))
+                except Exception:
+                    issues.append('unsupported_page_stream')
+                _collect_form_xobjects(xres, page_spans, xmaps, depth + 1, seen_xo)
+
         for ref in refs:
             if isinstance(ref,tuple):
                 try:
@@ -620,10 +725,11 @@ def parse_pdf(data, path, stdlib):
                     spans.extend(pdf_lines(streams[ref[0]],maps))
                 except Exception:
                     issues.append('unsupported_page_stream')
+        _collect_form_xobjects(resources, spans, maps)
         rows, two = ordered(spans,media[2]-media[0])
         if two:
             columns.append(p)
-        pages.append('\n'.join(s[2] for s in rows))
+        pages.append(_join_visual_lines(rows))
         for index,ref in enumerate(resolve(d.get('/Annots')) or []):
             a = resolve(ref)
             if not isinstance(a,dict):
@@ -713,84 +819,135 @@ def docx(data):
 
 
 class Clip(HTMLParser):
+    BLOCK_TAGS = frozenset({
+        'p','div','li','h1','h2','h3','h4','h5','h6','tr','blockquote',
+        'br','hr','section','article','title','header','footer','td','th',
+    })
+
     def __init__(self):
         super().__init__()
-        self.meta, self.notes, self.active, self.parts = {}, [], [], []
+        self.meta, self.notes, self.active, self.parts, self.cur = {}, [], [], [], []
         self.skip = False
+
+    def _flush(self):
+        if self.cur:
+            line = ''.join(self.cur).strip()
+            if line:
+                self.parts.append(line)
+            self.cur.clear()
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         if tag in ('script','style'):
             self.skip = True
+        if tag in self.BLOCK_TAGS:
+            self._flush()
         if tag == 'meta':
             key = (a.get('name') or a.get('property') or '').lower().replace('citation_','').replace('dc.','')
             if key and a.get('content'):
                 self.meta[key] = a['content']
-        if tag in ('mark','blockquote','u','del','ins','title','q') or a.get('data-annotation'):
+        style_bg = bool(re.search(r'background(?:-color)?:\s*[^;]+', a.get('style',''), re.I))
+        cls_hl = bool(re.search(r'\b(?:highlight|annot|underline|comment)\b', a.get('class',''), re.I))
+        if tag in ('mark','blockquote','u','del','ins','title','q') or a.get('data-annotation') or (tag == 'span' and (style_bg or cls_hl)):
             self.active.append([tag,a,self.getpos(),[]])
 
     def handle_data(self,data):
         if not self.skip:
-            self.parts.append(data)
+            self.cur.append(data)
             for item in self.active:
                 item[3].append(data)
 
     def handle_endtag(self, tag):
         if tag in ('script','style'):
             self.skip = False
+        if tag in self.BLOCK_TAGS:
+            self._flush()
         for item in reversed(self.active):
             if item[0]==tag:
                 self.active.remove(item)
                 _,a,(line,col),parts = item
-                s = ''.join(parts)
+                s = ''.join(parts).strip()
                 if tag == 'title':
                     self.meta.setdefault('title',s)
                 else:
                     style = re.search(r'background(?:-color)?:\s*([^;]+)',a.get('style',''))
-                    self.notes.append(mark({'mark':'highlight','u':'underline','del':'strikeout',
-                                            'blockquote':'quote','q':'quote'}.get(tag,'comment'),
-                                           s,a.get('data-annotation') or a.get('title'),
+                    kind = {'mark':'highlight','u':'underline','del':'strikeout',
+                            'blockquote':'quote','q':'quote'}.get(tag)
+                    if kind is None:
+                        kind = 'highlight' if (style or 'highlight' in a.get('class','').lower()) else 'comment'
+                    self.notes.append(mark(kind, s, a.get('data-annotation') or a.get('title'),
                                            a.get('data-color') or (style[1] if style else None),
                                            (a.get('data-tags') or '').split(),line=line,column=col,
                                            selector='#'+a['id'] if a.get('id') else tag,cite=a.get('cite')))
                 break
 
+    def close(self):
+        super().close()
+        self._flush()
+
+
+BIB_MONTHS = dict(jan='January',feb='February',mar='March',apr='April',may='May',jun='June',
+                  jul='July',aug='August',sep='September',oct='October',nov='November',dec='December')
+
+
+def _bib_read_atom(text, pos, strings):
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    if pos >= len(text):
+        return '', pos
+    start = pos
+    if text[pos] in '{"':
+        opener = text[pos]
+        pos += 1
+        depth = 1
+        while depth and pos < len(text):
+            c = text[pos]
+            if c == '\\':
+                pos += 2
+                continue
+            if opener == '"':
+                depth -= (c == '"')
+            else:
+                depth += (c == '{') - (c == '}')
+            pos += 1
+        if depth:
+            raise ValueError('unclosed_bib_field')
+        return text[start+1:pos-1], pos
+    while pos < len(text) and text[pos] not in ',})#\n\r':
+        pos += 1
+    tok = text[start:pos].strip()
+    return strings.get(tok.lower(), tok), pos
+
 
 def bib_entries(text):
-    for m in re.finditer(r'(?im)@\s*(\w+)\s*[{(]\s*([^,\s]+)\s*,',text):
+    clean = re.sub(r'(?m)^\s*%.*$', '', text)
+    strings = dict(BIB_MONTHS)
+    for sm in re.finditer(r'(?im)(?:^|(?<=[\s}]))@\s*string\s*[{(]\s*([\w:-]+)\s*=\s*', clean):
+        val, _ = _bib_read_atom(clean, sm.end(), strings)
+        strings[sm[1].lower()] = val
+    for m in re.finditer(r'(?im)(?:^|(?<=[\s}]))@\s*(\w+)\s*[{(]\s*([^,\s]+)\s*,', clean):
         if m[1].lower() in ('comment','preamble','string'):
             continue
         pos = m.end()
         row = dict(entrytype=m[1],citekey=m[2])
         while True:
-            key = re.match(r'\s*,?\s*([\w:-]+)\s*=\s*',text[pos:])
+            key = re.match(r'\s*,?\s*([\w:-]+)\s*=\s*', clean[pos:])
             if not key:
                 break
             pos += key.end()
-            if pos >= len(text):
+            if pos >= len(clean):
                 break
-            start = pos
-            if text[pos] in '{"':
-                opener = text[pos]
-                pos += 1
-                depth = 1
-                while depth and pos < len(text):
-                    c = text[pos]
-                    if c=='\\':
-                        pos += 1
-                    elif opener=='"':
-                        depth -= c=='"'
-                    else:
-                        depth += (c=='{')-(c=='}')
-                    pos += 1
-                if depth:
-                    raise ValueError('unclosed_bib_field')
-                value = text[start+1:pos-1]
-            else:
-                while pos<len(text) and text[pos] not in ',})\n':
-                    pos += 1
-                value = text[start:pos].strip()
-            row[key[1].lower()] = value
+            parts = []
+            atom, pos = _bib_read_atom(clean, pos, strings)
+            parts.append(atom)
+            while True:
+                mcat = re.match(r'\s*#\s*', clean[pos:])
+                if not mcat:
+                    break
+                pos += mcat.end()
+                atom, pos = _bib_read_atom(clean, pos, strings)
+                parts.append(atom)
+            row[key[1].lower()] = ''.join(parts)
         yield row
 
 
@@ -808,14 +965,20 @@ def prose_lines(text):
         yield '' if fence else line
 
 
+def _split_md_cells(line):
+    PH = "\x00PIPE\x00"
+    safe_l = line.replace("\\|", PH).strip().strip("|")
+    return [c.replace(PH, "|").strip(" \t" + chr(96)) for c in safe_l.split("|")]
+
+
 def table_rows(text):
     rows, header = [], []
     for no,line in enumerate(prose_lines(text),1):
         if '|' not in line:
             header = []
             continue
-        cells = [c.strip(' \t' + chr(96)) for c in line.strip().strip('|').split('|')]
-        if all(re.fullmatch(':?-{2,}:?',c) for c in cells):
+        cells = _split_md_cells(line)
+        if cells and all(re.fullmatch(':?-{1,}:?',c) for c in cells):
             continue
         if not header:
             header = cells
@@ -828,14 +991,56 @@ PAGE = re.compile(r'(?i)(?:\b(?:pp?\.|page)\s*[:：]?\s*(\d+)(?!\d|\.\d)|第\s*(
 MARKS = re.compile(r'(?<!=)==([^=\n]+?)==(?!=)|<u>(.*?)</u>|~~(.*?)~~|^\s*>\s*(.+)|'
                    r'(?:批注|笔记|疑问|高亮|划线|comment|note|highlight)\s*[:：]\s*(.+)|'
                    r'\\(todo|hl|underline|marginpar|footnote)\{([^{}]+)\}|<!--(.*?)-->',re.I)
+TEX_CMD_RX = re.compile(r'\\(todo|hl|underline|marginpar|footnote|sout|textcolor)\s*\{', re.I)
+FOOTNOTE_RX = re.compile(r'^\[\^([^\]]+)\]:\s*(.+)')
+CALLOUT_RX = re.compile(r'^\[!(note|tip|important|warning|caution)\]\s*(.*)', re.I)
 
 
-def prose(text):
+def _extract_braced(s, open_idx):
+    depth, i = 0, open_idx
+    while i < len(s):
+        c = s[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0:
+                return s[open_idx+1:i], i + 1
+        i += 1
+    return None, open_idx
+
+
+def prose(text, is_tex=False):
     notes = []
-    for number,line in enumerate(prose_lines(text),1):
+    plines = list(prose_lines(text))
+    for idx in range(len(plines)):
+        line = plines[idx]
+        if line.count('==') % 2 == 1 and idx + 1 < len(plines):
+            buf = [line]
+            for j in range(1, 3):
+                if idx + j < len(plines) and plines[idx + j].strip():
+                    buf.append(plines[idx + j])
+                    joined = " ".join(buf)
+                    if joined.count('==') % 2 == 0:
+                        plines[idx] = joined
+                        for k in range(1, j + 1):
+                            plines[idx + k] = ""
+                        break
+    for number,line in enumerate(plines,1):
+        if is_tex:
+            line = re.sub(r'(?<!\\)%.*$', '', line)
         pages = (int(m[1] or m[2]) for m in PAGE.finditer(line))
         page = next((n for n in pages if n>=1),None)
         tags = re.findall(r'(?<!\w)#([\w-]+)',line)
+        fn = FOOTNOTE_RX.match(line.strip())
+        if fn:
+            notes.append(mark('comment', '', fn[2].strip(), tags=tags + ['footnote:'+fn[1]],
+                              line=number, offset=0, context=line[:500], page=page))
+            continue
+        matched_spans = []
         for hit in MARKS.finditer(line):
             i = hit.lastindex
             kind = {1:'highlight',2:'underline',3:'strikeout',4:'quote',5:'comment',8:'comment'}.get(i)
@@ -844,9 +1049,37 @@ def prose(text):
             if i==5 and hit[0].lower().startswith(('高亮','highlight','划线')):
                 kind = 'underline' if hit[0].startswith('划线') else 'highlight'
             s = hit[i]
+            extra_tags = list(tags)
+            if i == 4:
+                cm = CALLOUT_RX.match(s.strip())
+                if cm:
+                    extra_tags.append(cm[1].lower())
+                    s = cm[2].strip() or cm[1].lower()
+            matched_spans.append((hit.start(), hit.end()))
             notes.append(mark(kind, '' if kind=='comment' else s, s if kind=='comment' else '',
-                              tags=tags,line=number,offset=hit.start(i),context=line[:500],
+                              tags=extra_tags,line=number,offset=hit.start(i),context=line[:500],
                               page=page))
+        for tm in TEX_CMD_RX.finditer(line):
+            if any(a <= tm.start() < b for a, b in matched_spans):
+                continue
+            cmd = tm[1].lower()
+            val, end_pos = _extract_braced(line, tm.end() - 1)
+            if val is None:
+                continue
+            if cmd == 'textcolor':
+                while end_pos < len(line) and line[end_pos].isspace():
+                    end_pos += 1
+                if end_pos < len(line) and line[end_pos] == '{':
+                    val2, _ = _extract_braced(line, end_pos)
+                    if val2 is not None:
+                        val = val2
+                    else:
+                        continue
+                else:
+                    continue
+            kind = {'hl':'highlight','textcolor':'highlight','underline':'underline','sout':'strikeout'}.get(cmd,'comment')
+            notes.append(mark(kind, '' if kind=='comment' else val, val if kind=='comment' else '',
+                              tags=tags,line=number,offset=tm.end(),context=line[:500],page=page))
     return notes
 
 
@@ -895,8 +1128,10 @@ def from_rows(rows,issues=None):
         a.update(author=d.get('author'),date=d.get('date'))
         if score is not None:
             a['ocr_review'] = 'below_threshold' if score<ANN['ocr_min'] else 'check_geometry'
-        if a['anchor']['target'] or raw is not None and str(raw).strip():
-            a['confidence']='low'
+        if score is not None:
+            a['confidence'] = 'low' if (score < ANN['ocr_min'] or a['anchor']['target']) else 'high'
+        elif a['anchor']['target'] or (raw is not None and str(raw).strip()):
+            a['confidence'] = 'low'
         notes.append(a)
     return notes
 
@@ -933,6 +1168,26 @@ def parse(data, path, stdlib=False):
         obj = ([json.loads(s) for s in text.splitlines() if s.strip()] if ext=='.jsonl' else
                json.loads(text) if ext=='.json' else yaml(text))
         rows = structured_rows(obj)
+        for r in rows:
+            if isinstance(r.get('issued'), dict) and isinstance(r['issued'].get('date-parts'), list) and r['issued']['date-parts']:
+                dp0 = r['issued']['date-parts'][0]
+                if isinstance(dp0, list) and dp0:
+                    r.setdefault('year', str(dp0[0]))
+            if isinstance(r.get('author'), list):
+                names = []
+                for au in r['author']:
+                    if isinstance(au, dict):
+                        nm = " ".join(x for x in (au.get('given'), au.get('family')) if x).strip() or au.get('literal', '')
+                        if nm:
+                            names.append(nm)
+                    elif isinstance(au, str) and au.strip():
+                        names.append(au.strip())
+                if names:
+                    r['author'] = " and ".join(names)
+            if r.get('DOI') and not r.get('doi'):
+                r['doi'] = r['DOI']
+            if r.get('id') and not r.get('citekey') and (r.get('title') or r.get('issued') or r.get('DOI') or r.get('doi')):
+                r['citekey'] = str(r['id'])
     elif ext in ('.xml','.rdf'):
         root = ET.fromstring(text)
         meta = xmlmeta(root)
@@ -946,7 +1201,7 @@ def parse(data, path, stdlib=False):
                 rows.append(d)
     else:
         rows = table_rows(text)
-        notes = prose(text)
+        notes = prose(text, is_tex=(ext == '.tex'))
         front = re.match(r'---[ \t]*\r?\n(.*?)^---[ \t]*\r?$',text,re.M|re.S)
         if front:
             try:
@@ -1159,12 +1414,16 @@ def evaluate_claim_grounding(claim, source_text, *, evidence_anchor=None, claim_
     if claim_nums and not claim_nums <= _sig_numbers(src_pool):
         if any(num not in src_pool for num in claim_nums):
             return False, "ungrounded_numeric_claim", ""
+    NEG_POL_RX = re.compile(r"\b(?:not|no|never|cannot|can't|does not|do not|without|fails to|non-causal|neither|nor)\b|并非|不能|尚未|不构成|非因果|未见|无显著", re.I)
+    if bool(NEG_POL_RX.search(claim)) != bool(NEG_POL_RX.search(src_pool)):
+        if bool(NEG_POL_RX.search(claim)) or bool(NEG_POL_RX.search(source_text)):
+            return False, "negation_mismatch", ""
     if isinstance(evidence_anchor, str) and evidence_anchor.strip():
         n_ea = _norm_ws_dehyphen(evidence_anchor)
         if evidence_anchor in source_text or (n_ea and n_ea in n_src):
             c_asc, c_cjk = _grounding_tokens(claim)
             s_asc, s_cjk = _grounding_tokens(src_pool)
-            if (set(c_asc) & set(s_asc)) or (set(c_cjk) & set(s_cjk)) or (isinstance(claim_id, str) and claim_id.strip()):
+            if (set(c_asc) & set(s_asc)) or (set(c_cjk) & set(s_cjk)):
                 return True, "paraphrase_anchored", evidence_anchor
     c_asc, c_cjk = _grounding_tokens(claim)
     s_asc, s_cjk = _grounding_tokens(source_text)

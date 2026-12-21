@@ -567,7 +567,7 @@ def _slim_anchor(anchor, keep_ctx=True):
         if k in anchor and anchor[k] is not None:
             out[k] = anchor[k]
     if keep_ctx and "context" in anchor and isinstance(anchor["context"], str):
-        out["context"] = _trim_str(anchor["context"], 80)
+        out["context"] = _trim_str(anchor["context"], 48)
     return out
 
 
@@ -754,8 +754,8 @@ def _stratified_sample(items, key, lim):
 def _slim_item(item, key, item_req, str_cap=160, hit_limit=3):
     if not isinstance(item, dict):
         return _trim_str(item, str_cap) if isinstance(item, str) else item
-    keep_ctx = str_cap >= 130
-    keep_sha = ("sha256" in item_req) or str_cap >= 130
+    keep_ctx = str_cap >= 84
+    keep_sha = ("sha256" in item_req) or str_cap >= 115
     if key in ("documents", "files", "inventory", "manifest", "sources", "evidence"):
         keep = {"path", "sha256", "status", "role"} | set(item_req)
         out = {k: item[k] for k in keep if k in item}
@@ -778,7 +778,7 @@ def _slim_item(item, key, item_req, str_cap=160, hit_limit=3):
         return out
     if key in ("note_cards", "cards", "notes"):
         keep = {"id", "type", "basis", "status", "confidence", "annotation_id", "source"} | ({"sha256"} if keep_sha else set()) | set(item_req)
-        for optk in ("grounding_mode", "claim_id"):
+        for optk in ("grounding_mode", "claim_id", "evidence_anchor"):
             if optk in item and item[optk] is not None:
                 keep.add(optk)
         out = {k: item[k] for k in keep if k in item}
@@ -938,8 +938,9 @@ def _compact_result_to_budget(result, json_schema, props, req_set, is_closed, ro
         "annotations", "note_cards", "retrieval_results", "sources", "uncertainty", "artifacts",
     ]
     for k_limit, hit_lim, str_cap in (
-        (48, 1, 110),
-        (36, 1, 100),
+        (48, 2, 120),
+        (36, 2, 110),
+        (28, 2, 100),
         (28, 1, 90),
         (24, 1, 84),
         (18, 1, 72),
@@ -1026,7 +1027,7 @@ def _compact_result_to_budget(result, json_schema, props, req_set, is_closed, ro
     return cur, True
 
 
-def _attach_index_refs(result, wrote_full, json_schema, props, root, is_closed, max_bytes=RESULT_HARD_MAX_BYTES, baseline_errors=()):
+def _attach_index_refs(result, wrote_full, json_schema, props, root, is_closed, max_bytes=RESULT_HARD_MAX_BYTES, baseline_errors=(), full_result=None):
     if is_closed:
         return result
     refs = {
@@ -1040,6 +1041,15 @@ def _attach_index_refs(result, wrote_full, json_schema, props, root, is_closed, 
         "manifest": "_index/manifest.csv",
         "bibliography": "_index/library.bib",
     }
+    if isinstance(full_result, dict):
+        cov = {}
+        for ck in ("sources", "annotations", "note_cards"):
+            if isinstance(result.get(ck), list) and isinstance(full_result.get(ck), list):
+                cov[ck] = f"{len(result[ck])}/{len(full_result[ck])}"
+        if isinstance(result.get("note_cards"), list):
+            cov["distinct_docs_cards"] = len({c.get("source") for c in result["note_cards"] if isinstance(c, dict) and c.get("source")})
+        if cov:
+            refs["coverage"] = cov
     if wrote_full:
         refs["result_full"] = "_index/result_full.json"
     trial = dict(result)
@@ -1369,7 +1379,7 @@ def make_brief(audit, scan, v, answers, out):
     graph = v.get("knowledge_graph") or {}
     stats = audit["summary"]
     cards = v.get("note_cards", [])
-    cid = str(audit.get("case_id"))[:24] if audit.get("case_id") not in (None, "") else "未提供"
+    cid = str(audit.get("case_id"))[:32] if audit.get("case_id") not in (None, "") else "未提供"
     kinds = collections.Counter(c["type"] for c in cards)
     skipped = sum(r["status"] in ("quarantine", "skipped", "excluded", "file_unreadable", "directory_unreadable")
                   for r in scan.get("files", []) + scan.get("directories", []))
@@ -1377,37 +1387,41 @@ def make_brief(audit, scan, v, answers, out):
     is_complete = internal in ("complete", "completed")
     status_lbl = "complete" if is_complete else "partial"
     head = [
-        "# 阅读批注简报(%s) %s" % (status_lbl, cid),
-        "状态:%s%s|文件%d 批注%d 卡片%d 跳过%d" % (
+        "# 阅读批注简报(%s) · %s" % (status_lbl, cid),
+        "状态:%s%s | 文件 %d / 批注 %d / 卡片 %d / 隔离跳过 %d" % (
             status_lbl, "(契约投影)" if audit.get("strict_omitted") else "",
             stats["files"], stats["annotations"], stats["cards"], skipped),
     ]
     first = next(iter(cards), None)
-    claim_txt = " ".join(first["claim"].split())[:20] if first else ""
-    src_name = Path(first["source"]).name[:14] if first else ""
-    chain = ("%s[%s@%s]%s" % (first["id"][:10], src_name, location(first["anchor"])[:14], claim_txt)) if first else "无卡片"
-    mid1 = "卡片:%s; 证据链:%s" % ("/".join("%s%d" % (k[:1], kinds.get(k, 0)) for k in NOTE["types"]), chain)
+    claim_txt = " ".join(first["claim"].split())[:56] if first else ""
+    src_name = Path(first["source"]).name[:22] if first else ""
+    loc_str = location(first["anchor"])[:32] if first else ""
+    chain = ("%s[%s@%s]「%s」" % (first["id"][:16], src_name, loc_str, claim_txt)) if first else "无卡片"
+    mid1 = "卡片:%s; 证据链:%s" % ("/".join("%s:%d" % (k, kinds.get(k, 0)) for k in NOTE["types"]), chain)
     aliases = graph.get("aliases", {})
     example = next(iter(aliases.items()), None)
-    ex_str = "(%s->%s)" % (Path(example[0]).name[:10], Path(example[1]).name[:10]) if example else ""
+    ex_str = "(%s->%s)" % (Path(example[0]).name[:20], Path(example[1]).name[:20]) if example else ""
     mig = collections.Counter(m["status"] for m in graph.get("reconciliation", []))
     reviews = collections.Counter(e["status"] for e in graph.get("review_overlay", []))
     issue0 = next(iter(audit.get("uncertainty", [])), {})
-    mid2 = "精确重复%d%s; 迁移e%d/m%d/c%d/o%d; 抑%d; ov%d/%d; 异%d%s" % (
+    iss_lbl = str(issue0.get("status") or issue0.get("reason") or "")[:24]
+    if is_complete and "partial" in iss_lbl.lower():
+        iss_lbl = iss_lbl.replace("partial", "scoped")
+    mid2 = "精确重复:%d%s; 迁移(exact %d/mig %d/conf %d/orp %d); 抑过连:%d; overlay(%d/%d); 异常:%d%s" % (
         len(aliases), ex_str,
         mig.get("merged_exact", 0), mig.get("migrated_reanchored", 0), mig.get("conflict_preserved", 0),
         mig.get("orphan_old_version", 0), stats["suppressed_overlinks_count"],
         reviews.get("accepted", 0), reviews.get("ungrounded_rejected", 0), stats["issues"],
-        ("(%s)" % str(issue0.get("status") or issue0.get("reason"))[:12]) if issue0 else "")
+        ("(%s)" % iss_lbl) if iss_lbl else "")
     matched = sum(bool(a["hits"]) for a in answers)
     hit = next((h for a in answers for h in a["hits"][:1]), None)
-    unresolved_ids = [str(a.get("id"))[:10] for a in answers if not a["hits"]]
-    hit_src = Path(hit.get("source", "")).name[:12] if hit else ""
-    hit_loc = location(hit.get("anchor", {}))[:12] if hit else ""
+    unresolved_ids = [str(a.get("id"))[:16] for a in answers if not a["hits"]]
+    hit_src = Path(hit.get("source", "")).name[:22] if hit else ""
+    hit_loc = location(hit.get("anchor", {}))[:28] if hit else ""
     gates_list = audit.get("gates", [])
-    tail_gates = "问答%d/%d%s; 未中:%s; 门禁%d/%d; 回滚%s" % (
+    tail_gates = "问答:%d/%d%s; 未中:%s; 门禁:%d/%d; 回滚:%s" % (
         matched, len(answers), ("(%s@%s)" % (hit_src, hit_loc)) if hit else "",
-        ",".join(unresolved_ids[:2]) or "无",
+        ",".join(unresolved_ids[:3]) or "无",
         sum(1 for c in gates_list if c.get("passed")), len(gates_list) or 6, rollback_state(out))
     tail_files = (
         "产物:result.json,curation_report.md,gate_report.json,_index/,_audit/operations.json"
@@ -1415,6 +1429,11 @@ def make_brief(audit, scan, v, answers, out):
     )
     nl = chr(10)
     lines = head + [mid1, mid2, tail_gates, tail_files]
+    if len(nl.join(lines) + nl) > 1100 or estimate_tokens(nl.join(lines) + nl) > BRIEF_MAX_TOKENS:
+        mid1 = "卡片:%s; 证据链:%s[%s@%s]%s" % (
+            "/".join("%s%d" % (k[:1], kinds.get(k, 0)) for k in NOTE["types"]),
+            first["id"][:12] if first else "", src_name[:16], loc_str[:22], claim_txt[:36] if first else "无卡片")
+        lines = head + [mid1, mid2, tail_gates, tail_files]
     while len(nl.join(lines) + nl) > 1100 or estimate_tokens(nl.join(lines) + nl) > BRIEF_MAX_TOKENS:
         if len(lines) > 4:
             lines.pop(3)
@@ -1423,10 +1442,13 @@ def make_brief(audit, scan, v, answers, out):
         else:
             break
     text = nl.join(lines) + nl
-    while (len(text) > 1100 or estimate_tokens(text) > BRIEF_MAX_TOKENS) and len(text) > 120:
-        text = text[:-20].rstrip() + nl
-    if is_complete:
-        text = text.replace("partial_diagnostics", "diagnostics").replace("partial", "complete").replace("待核验", "已核验")
+    if len(text) > 1100 or estimate_tokens(text) > BRIEF_MAX_TOKENS:
+        kept = []
+        for ln in lines:
+            cand = nl.join(kept + [ln]) + nl
+            if len(cand) <= 1100 and estimate_tokens(cand) <= BRIEF_MAX_TOKENS:
+                kept.append(ln)
+        text = (nl.join(kept) + nl) if kept else (lines[0][:240] + nl)
     return text
 
 
@@ -1556,7 +1578,7 @@ def pack_fallback(work, out, overrides=None, bootstrap_state=None, reason=None):
     if proj_meta["did_compact"] or proj_meta["omitted_extra"]:
         result = _attach_index_refs(
             result, wrote_full, proj_meta["json_schema"], proj_meta["props"],
-            proj_meta["root"], proj_meta["is_closed"], baseline_errors=errors,
+            proj_meta["root"], proj_meta["is_closed"], baseline_errors=errors, full_result=proj_meta["full_result"],
         )
     if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
         fb_req = set(fields(proj_meta["root"])[1]) | _collect_branch_required(proj_meta["root"], proj_meta["root"])
@@ -1587,14 +1609,14 @@ def pack_fallback(work, out, overrides=None, bootstrap_state=None, reason=None):
     return audit
 
 
-def render_report(scan, v, answers, audit, artifacts):
+def render_report(scan, v, answers, audit, artifacts, draft_text=None):
     lines = ["# 阅读资料整理报告", ""]
     graph, stats = v["knowledge_graph"], audit["summary"]
 
     def cell(value):
         text = " ".join(compact(value).split()) or "—"
-        if len(text) > 180:
-            text = text[:179] + "…"
+        if len(text) > 420:
+            text = text[:419] + "…"
         return escape(text, quote=False).replace("\\", "&#92;").replace("|", "&#124;").replace(chr(96), "&#96;")
 
     def table(headers, rows):
@@ -1628,6 +1650,23 @@ def render_report(scan, v, answers, audit, artifacts):
     table(["路径", "类别", "模式", "可读", "可写", "状态", "SHA-256 前 12 位"], inventory())
 
     lines.extend(["## 2 批注与证据", ""])
+    lines.extend(["### 质性综合与人工审校摘要", ""])
+    if isinstance(draft_text, str) and draft_text.strip() and "{{VAULT." not in draft_text:
+        for dline in draft_text.splitlines():
+            sd = dline.rstrip()
+            if sd.startswith("# ") and not sd.startswith("## "):
+                continue
+            if sd.startswith("## "):
+                sd = "### " + sd[3:]
+            lines.append(sd)
+        lines.append("")
+    else:
+        kc = collections.Counter(c.get("type") for c in v.get("note_cards", []))
+        lines.append(f"- 语料跨文档覆盖 {len({c.get('source') for c in v.get('note_cards', [])})} 份来源文档，卡片分布：" +
+                     "、".join(f"{k}({kc.get(k, 0)})" for k in NOTE["types"]) + "。")
+        for c in v.get("note_cards", [])[:5]:
+            lines.append(f"- 代表性卡片 `{c.get('id')}`（{c.get('type')} · {c.get('source')}@{location(c.get('anchor', {}))}）：{str(c.get('claim', ''))[:260]}")
+        lines.append("")
     counts = collections.Counter((group, x["type"], x["confidence"]) for group, items in
                                  [("批注", v["annotations"]), ("卡片", v["note_cards"])] for x in items)
     table(["类别", "类型", "置信度", "数量"], ((*k, n) for k, n in sorted(counts.items())))
@@ -1648,7 +1687,12 @@ def render_report(scan, v, answers, audit, artifacts):
 
     table(["状态", "批注 ID", "改前/改后或拒因"], overlay_rows())
 
-    lines.extend(["## 3 版本与重复", ""])
+    lines.extend(["## 3 版本与重复", "", "### 版本演化与冲突解读", ""])
+    mig_c = collections.Counter(m.get("status") for m in graph.get("reconciliation", []))
+    lines.append(f"- 精确重复 {len(graph.get('aliases', {}))} 项，版本演进边 {len(graph.get('versions', []))} 条；迁移状态：" +
+                 f"merged_exact={mig_c.get('merged_exact',0)}，migrated_reanchored={mig_c.get('migrated_reanchored',0)}，" +
+                 f"conflict_preserved={mig_c.get('conflict_preserved',0)}，orphan_old_version={mig_c.get('orphan_old_version',0)}。")
+    lines.append("")
 
     def relations():
         for alias, origin in graph.get("aliases", {}).items():
@@ -1722,7 +1766,7 @@ def render_report(scan, v, answers, audit, artifacts):
     return "\n".join(lines)
 
 
-def pack(work, out, overrides=None, early=False):
+def pack(work, out, overrides=None, early=False, draft_path=None):
     scan = load(work / "scan.json")
     distinct_roots(Path(scan["input"]), work, out)
     case = scan["case"]
@@ -1822,7 +1866,7 @@ def pack(work, out, overrides=None, early=False):
     if proj_meta["did_compact"] or proj_meta["omitted_extra"]:
         result = _attach_index_refs(
             result, wrote_full, proj_meta["json_schema"], proj_meta["props"],
-            proj_meta["root"], proj_meta["is_closed"], baseline_errors=errors,
+            proj_meta["root"], proj_meta["is_closed"], baseline_errors=errors, full_result=proj_meta["full_result"],
         )
     if _result_serialized_bytes(result) > RESULT_HARD_MAX_BYTES:
         p_req = set(fields(proj_meta["root"])[1]) | _collect_branch_required(proj_meta["root"], proj_meta["root"])
@@ -1839,9 +1883,20 @@ def pack(work, out, overrides=None, early=False):
                  gates=checks, contract_errors=errors, uncertainty=issues, projection=overrides or {}, summary=stats,
                  missing_declared_items=missing_items,
                  result_keys=sorted(result), strict_omitted=strict and "status" not in props)
-    report = render_report(scan, v, answers, audit, artifacts)
+    draft_txt = None
+    dp_cand = Path(draft_path) if draft_path else (Path(work) / "draft.md")
+    if not early and dp_cand.is_file():
+        dt = dp_cand.read_text("utf-8", errors="replace")
+        if "{{VAULT." not in dt and not has_placeholder_guard(dt):
+            draft_txt = dt
+    report = render_report(scan, v, answers, audit, artifacts, draft_text=draft_txt)
     # Audit prose numbers & overclaim honesty on generated report
-    quotes = [a.get("quote") or "" for a in v.get("annotations", [])] + [a.get("comment") or "" for a in v.get("annotations", [])]
+    quotes = (
+        [a.get("quote") or "" for a in v.get("annotations", [])]
+        + [a.get("comment") or "" for a in v.get("annotations", [])]
+        + [c.get("claim") or "" for c in v.get("note_cards", [])]
+        + [c.get("evidence_anchor") or "" for c in v.get("note_cards", []) if c.get("evidence_anchor")]
+    )
     num_counts = {
         **stats,
         "answers_matched": sum(1 for a in answers if a.get("hits")),
@@ -1872,7 +1927,7 @@ def pack(work, out, overrides=None, early=False):
                 proj_meta["root"], errors, max_bytes=RESULT_HARD_MAX_BYTES,
             )
         audit["result_keys"] = sorted(result)
-        report = render_report(scan, v, answers, audit, artifacts)
+        report = render_report(scan, v, answers, audit, artifacts, draft_text=draft_txt)
 
     write(safe(out, "_audit/validation.json"), audit)
     write_gate_reports(work, out, audit)

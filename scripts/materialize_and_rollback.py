@@ -209,7 +209,7 @@ def _card_markdown(c):
     return "\n".join(parts)
 
 
-def materialize(work, out, no_copy=False):
+def materialize(work, out, no_copy=False, record_manifest=True):
     scan, v = load(work / "scan.json"), load(work / "vault.json")
     root = Path(scan["input"])
     distinct_roots(root, work, out)
@@ -258,7 +258,8 @@ def materialize(work, out, no_copy=False):
         put("cards/" + c["id"] + ".md", _card_markdown(c))
     state = dict(run_id=run, failures=failures, no_copy=no_copy, output=str(out.resolve()),
                  vault_sha256=hashfile(work / "vault.json"))
-    write(work / "materialization.json", state)
+    target_manifest = "materialization.json" if record_manifest else "materialization_rehearsal.json"
+    write(work / target_manifest, state)
     return state
 
 

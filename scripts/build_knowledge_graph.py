@@ -56,7 +56,9 @@ def related(cards):
                 c['broader_terms'].extend(spec['broader_terms'])
                 postings[term].append(c)
         c['broader_terms']=sorted(set(c['broader_terms']))
-        c['entities'] = sorted(set(re.findall(r'\b[A-Z][a-zA-Z0-9]*(?:[-_][A-Za-z0-9]+)+\b|\b[A-Z]{2,}\d+\b',text)))
+        ascii_ents = re.findall(r'\b[A-Z][a-zA-Z0-9]*(?:[-_][A-Za-z0-9]+)+\b|\b[A-Z]{2,}\d+\b',text)
+        cjk_terms = re.findall(r'[\u4e00-\u9fff]{2,6}(?:阻抗|烧结|电解质|迁移|晶界|致密|相变|催化|电极|电池|晶体|拟合|误差)',text)
+        c['entities'] = sorted(set(ascii_ents + cjk_terms))
         for name in c['entities']:
             postings[name].append(c)
         for word in TAX['generic']:
@@ -237,12 +239,28 @@ def build(work,overlay=None):
             ebasis['grounding_mode'] = extra['grounding_mode']
         edge('supported_by',cid,a['id'],ebasis)
     existing = set()
+    def _atomic_sentences(txt):
+        parts = [s.strip() for s in re.split(r'(?<=[.!?。！？])\s+|\n+', str(txt or '')) if len(s.strip()) >= 24]
+        return parts if len(parts) >= 2 else []
+
     for a in annotations:
         basis = 'quote' if a['quote'] else 'comment'
         if not a[basis]:
             continue
         kind = next((k for k,pat in NOTE['cues'].items() if re.search(pat,a['comment']+' '+a['quote'],re.I)),NOTE['fallback'])
-        card(a,kind,a[basis],basis,'extractive' if basis=='quote' and a['confidence']=='high' else 'needs_review')
+        base_status = 'extractive' if basis=='quote' and a['confidence']=='high' else 'needs_review'
+        sents = _atomic_sentences(a[basis])
+        if sents:
+            for s_idx, sent in enumerate(sents[:6], 1):
+                skind = next((k for k,pat in NOTE['cues'].items() if re.search(pat, sent + ' ' + a.get('comment',''), re.I)), kind)
+                card(a, skind, sent, basis, base_status, extra={'claim_id': f"{a['id']}-S{s_idx}", 'evidence_anchor': sent, 'grounding_mode': 'atomic_sentence'})
+        else:
+            card(a,kind,a[basis],basis,base_status)
+        # Preserve substantive reader comment alongside quote as a separate card
+        cmt = (a.get('comment') or '').strip()
+        if basis == 'quote' and len(cmt) >= 16 and cmt != a['quote'].strip() and not re.fullmatch(r'check\s*\d+', cmt, re.I):
+            ckind = next((k for k,pat in NOTE['cues'].items() if re.search(pat, cmt, re.I)), 'open_doubt' if '?' in cmt or '？' in cmt else NOTE['fallback'])
+            card(a, ckind, cmt, 'comment', 'needs_review')
     if overlay:
         raw = load(overlay)
         edits = raw.get('cards',[]) if isinstance(raw,dict) else raw
@@ -278,8 +296,17 @@ def build(work,overlay=None):
                 continue
             is_paraphrase = (g_mode == 'paraphrase_anchored')
             cstatus = ('paraphrase_anchored' if is_paraphrase else 'overlay_excerpt') if (basis=='quote' and a['confidence']=='high') else 'needs_review'
-            extra_meta = {'grounding_mode': g_mode, 'evidence_anchor': g_anchor, 'claim_id': edit.get('claim_id')} if (is_paraphrase or edit.get('claim_id')) else None
-            card(a,kind,claim,basis,cstatus,extra=extra_meta)
+            superseded_ids = [c['id'] for c in cards if c['annotation_id']==a['id'] and c['basis']==basis and c['status'] in ('extractive', 'needs_review')]
+            if superseded_ids and edit.get('supersede') is True:
+                sup_set = set(superseded_ids)
+                cards[:] = [c for c in cards if c['id'] not in sup_set]
+                links[:] = [e for e in links if not (e['type']=='supported_by' and e['source'] in sup_set)]
+            extra_meta = {}
+            if is_paraphrase or edit.get('claim_id'):
+                extra_meta.update({'grounding_mode': g_mode, 'evidence_anchor': g_anchor, 'claim_id': edit.get('claim_id')})
+            if superseded_ids:
+                extra_meta['supersedes'] = superseded_ids[0]
+            card(a,kind,claim,basis,cstatus,extra=extra_meta or None)
             reviews.append(dict(status='accepted',before=a[basis],after=claim,edit=edit))
     weak,suppressed = related(cards)
     graph = dict(edges=links+weak,suppressed_overlinks_count=suppressed,aliases=aliases,versions=versions,

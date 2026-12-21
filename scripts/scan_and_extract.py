@@ -89,6 +89,29 @@ def _clean_questions(case_data):
     return items
 
 
+def _stratified_ann_refs(annotations, limit=120):
+    by_src = collections.OrderedDict()
+    for a in annotations:
+        by_src.setdefault(a.get("source") or "", []).append(a)
+    picked = []
+    buckets = list(by_src.values())
+    idx = 0
+    while len(picked) < limit and any(idx < len(b) for b in buckets):
+        for b in buckets:
+            if idx < len(b):
+                picked.append(b[idx])
+                if len(picked) >= limit:
+                    break
+        idx += 1
+    return [
+        dict(annotation_id=a["id"], source=a.get("source"), anchor=a.get("anchor"),
+             available_bases=[b for b in ("quote", "comment") if a.get(b)],
+             quote_preview=(a.get("quote") or "")[:200],
+             comment_preview=(a.get("comment") or "")[:200])
+        for a in picked
+    ]
+
+
 def emit_skeletons(work, scan_state, case_data):
     work = Path(work)
     case_data = case_data or {}
@@ -139,15 +162,9 @@ def emit_skeletons(work, scan_state, case_data):
         input_files=[
             dict(path=r.get("path"), role=r.get("role"), status=r.get("status"),
                  annotations=len(r.get("annotations", [])), sha256_prefix=(r.get("sha256") or "")[:12])
-            for r in scan_state.get("files", [])[:40]
+            for r in scan_state.get("files", [])[:80]
         ],
-        annotation_refs=[
-            dict(annotation_id=a["id"], source=a.get("source"), anchor=a.get("anchor"),
-                 available_bases=[b for b in ("quote", "comment") if a.get(b)],
-                 quote_preview=(a.get("quote") or "")[:120],
-                 comment_preview=(a.get("comment") or "")[:120])
-            for a in annotations[:60]
-        ],
+        annotation_refs=_stratified_ann_refs(annotations, limit=120),
         item_templates=dict(
             review_overlay_item=dict(
                 annotation_id="<annotation_id_from_hints>",

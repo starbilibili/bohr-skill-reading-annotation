@@ -239,9 +239,19 @@ def search(scan,v,query='',kind=None,limit=20,**filters):
                       topic=[obj.get('topics'),obj.get('broader_terms'),body],
                       entity=[obj.get('entities'),body,meta],tag=[obj.get('tags'),meta.get('tags')],
                       year=meta.get('year') or (year[0] if year else ''))
+        _MONTH_MAP = {'jan':'01','feb':'02','mar':'03','apr':'04','may':'05','jun':'06',
+                      'jul':'07','aug':'08','sep':'09','oct':'10','nov':'11','dec':'12'}
+        def _norm_date_str(raw_d):
+            s = str(raw_d or '').strip()
+            for mn, mm in _MONTH_MAP.items():
+                s = re.sub(r'\b' + mn + r'[a-z]*\b', mm, s, flags=re.I)
+            m_my = re.match(r'^(\d{1,2})\s+((?:19|20)\d{2})$', s)
+            if m_my:
+                return m_my[2] + m_my[1].zfill(2)
+            return re.sub(r'\D','',s)[:8]
         def matches(k,f):
             if k in ('since','until'):
-                a,b = re.sub(r'\D','',date)[:8],re.sub(r'\D','',str(f))[:8]
+                a,b = _norm_date_str(date),_norm_date_str(f)
                 return bool(b) and len(a)>=len(b) and (a[:len(b)]>=b if k=='since' else a[:len(b)]<=b)
             actual = field_text(fields.get(k))
             return actual==norm(f) if k in ('year','citekey') else norm(f) in actual
@@ -256,7 +266,7 @@ def search(scan,v,query='',kind=None,limit=20,**filters):
         if q and q not in hay and not found and not expanded and not category_only:
             rejected['text']+=1
             continue
-        score = 10*int(bool(q) and q in hay)+len(found)+2*bool(expanded)
+        score = 12*int(bool(q) and q in hay)+3*len(found)+2*len(set(expanded))
         loc = obj.get('anchor',{})
         snippet = body[:240]
         if category=='documents':
