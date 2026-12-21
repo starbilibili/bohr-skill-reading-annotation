@@ -53,9 +53,9 @@ lock skeleton, and run `run-auto` + `status`:
 - `run-auto --work "$W"`
   `--input "$I" --output "$O"`
   `--resume-from execute`
-  `--max-chars 1000`
+  `--max-chars 1600`
 - `status --work "$W"`
-  `--max-chars 1200`
+  `--max-chars 1400`
 
 `run-auto` automatically performs:
 - anchored multi-format extraction,
