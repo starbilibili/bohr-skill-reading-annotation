@@ -8,11 +8,10 @@ description: "Extracts anchored reading annotations across PDF, DOCX, HTML, Mark
 MIT; Python 3.9+ stdlib only.
 `$I` read-only, `$W` work, `$O` output (disjoint).
 Budget: 64 requests / 900s.
-Turn stdout cap: `<= 3200` chars TOTAL per bash turn.
-When chaining 2-4 calls, pass `--max-chars 750` each.
+Turn stdout limit: `<= 3200` chars TOTAL per bash turn.
 Never read `$S/scripts/*.py` or `$S/examples/*`.
 No `cd`, `set -e`, `cat`, cross-turn vars.
-No `python3 -c` or heredoc reading `$W`/`$O`.
+No `python3 -c` or heredoc on `$W`/`$O`.
 Only emit `.json`/`.md`/`.csv`/`.bib` (0 `.jsonl`).
 CLI: `python3 -B "$S/scripts/skill_runner.py"`.
 State: `$W/state.json`; exit 2 -> follow `fix_hint`.
@@ -21,9 +20,10 @@ Add `--stdlib-only` for isolated parsing.
 ## Three Iron Laws
 
 1. **No First-Pass Early Exit**:
-   Never stop after 1st `run-auto` + `brief_preview`.
+   Never stop after 1st `run-auto`
+   plus `brief_preview`.
    Must run Stage-2 `inspect` on real data
-   and Stage-3 refinement before final handoff.
+   and Stage-3 refinement before handoff.
 2. **No Placeholders or Single-Anchor Collapse**:
    Ban `{{...}}`, `TODO`/`TBD`/`placeholder`/`待填`, `<...>`.
    Split multi-claim quotes into distinct
@@ -39,7 +39,7 @@ Add `--stdlib-only` for isolated parsing.
 
 Each `sh` block bootstraps `$S`, `$I`, `$W`, `$O`
 (with `$(pwd)/skill` and `$(pwd)/input` fallback).
-Run `bootstrap` -> `inventory` -> `plan` -> `inspect`:
+Keep chained stdout `<= 3200` chars total:
 
 ```sh
 export PYTHONDONTWRITEBYTECODE=1
@@ -50,27 +50,26 @@ done
 [ -z "${I:-}" ] && [ ! -d /input ] && [ -d "$(pwd)/input" ] && I="$(pwd)/input" W="${W:-$(pwd)/work}" O="${OUTPUT_DIR:-$(pwd)/output}"
 I="${I:-${INPUT_DIR:-/input}}" W="${W:-${WORK_DIR:-/app/work}}" O="${OUTPUT_DIR:-/app/output}"
 export S I W O; mkdir -p "$W" "$O"; SR="$S/scripts/skill_runner.py"
-python3 -B "$SR" bootstrap --work "$W" --input "$I" --output "$O" --max-chars 700
-python3 -B "$SR" inventory --work "$W" --max-chars 700
-python3 -B "$SR" plan --work "$W" --emit-skeleton --max-chars 700
+for c in bootstrap inventory; do python3 -B "$SR" "$c" --work "$W" --input "$I" --output "$O" --max-chars 600; done
+python3 -B "$SR" plan --work "$W" --emit-skeleton --max-chars 600
 python3 -B "$SR" inspect --work "$W" --case --task --max-chars 1000
 ```
 
 Turn 2: inspect hints, lock skeleton, run baseline:
-- `python3 -B "$SR" inspect --work "$W" --skeleton-hints --max-chars 1500`
-- `python3 -B "$SR" plan --work "$W" --plan "$W/plan_skeleton.json" --max-chars 700`
-- `python3 -B "$SR" run-auto --work "$W" --input "$I" --output "$O" --resume-from execute --max-chars 900`
+- `inspect --work "$W" --skeleton-hints --max-chars 1400`
+- `plan --work "$W" --plan "$W/plan_skeleton.json" --max-chars 600`
+- `run-auto --work "$W" --input "$I" --output "$O" --resume-from execute --max-chars 800`
 - Missing `case.json`/`task.md` writes `partial`; missing `$I` exits 2.
-- `case.json["missing"]` blocks `complete` only if critical.
+- `case.json["missing"]` blocks `complete` if critical.
 
 ## Stage 2: Targeted Inspection & Carriers
 
-Inspect actual vault records (`<= 3200` chars/turn):
-- `--annotations --limit 15 --max-chars 1400`
-- `--cards --limit 15 --max-chars 1400`
-- `--conflicts --max-chars 1000` + `--versions --max-chars 1000`
-- `--questions --max-chars 1200` + `--quarantine --max-chars 900`
-- `--entry <relpath>` or `--search <term>` (`--offset` paging)
+Run 1-2 `inspect --work "$W"` views/turn (`--max-chars 1200`):
+- `--annotations --limit 15`
+- `--cards --limit 15`
+- `--conflicts` / `--versions`
+- `--questions` / `--quarantine`
+- `--entry <relpath>` or `--search <term>` (`--offset`)
 - Guide: `$S/references/anchor_and_ocr_guide.md`
 
 |Carrier|Checks|
@@ -83,12 +82,11 @@ Inspect actual vault records (`<= 3200` chars/turn):
 
 ## Stage 3: Overlay, Draft & Audit
 
-Refine three artifacts from Stage-2 evidence:
-- **Overlay (`$W/review_overlay.json`)**:
-  Set `type` (`$S/config/note_card_schema.yaml`),
-  `basis`, `claim` (verbatim or anchored paraphrase;
-  keep negations/numbers; zero overclaims),
-  `evidence_anchor`, `claim_id`.
+Refine from Stage-2 evidence, then run Stage-3:
+- **Overlay (`$W/review_overlay.json`)**: JSON list of
+  `{"annotation_id":"...","type":"question|method|finding|reusable_point|open_doubt","basis":"quote|comment","claim":"...","evidence_anchor":"...","claim_id":"C1","reason":"..."}`
+  (keep negations/numbers; zero overclaims;
+  `$S/config/note_card_schema.yaml`).
 - **Graph & Queries (`$W/questions.json`)**:
   Verify 4-state reconciliation
   (`$S/references/versioning_and_recovery.md`):
@@ -98,8 +96,10 @@ Refine three artifacts from Stage-2 evidence:
   Run retrieval even for 0 questions;
   relax 1 item per `suggested_relaxations`.
 - **Draft (`$W/draft.md`)**:
-  Write cross-doc synthesis, conflict narrative,
-  query answers, caveats citing card IDs.
+  Write cross-doc synthesis,
+  conflict narrative,
+  query answers,
+  caveats citing card IDs.
   Over 72 KB stratifies `$O/result.json` +
   `$O/_index/result_full.json`
   (`$S/references/output_contract_checklist.md`).
@@ -113,18 +113,16 @@ done
 [ -z "${I:-}" ] && [ ! -d /input ] && [ -d "$(pwd)/input" ] && I="$(pwd)/input" W="${W:-$(pwd)/work}" O="${OUTPUT_DIR:-$(pwd)/output}"
 I="${I:-${INPUT_DIR:-/input}}" W="${W:-${WORK_DIR:-/app/work}}" O="${OUTPUT_DIR:-/app/output}"
 export S I W O; mkdir -p "$W" "$O"; SR="$S/scripts/skill_runner.py"
-python3 -B "$SR" reconcile --work "$W" --payload "$W/payload_skeleton.json" --max-chars 700
-python3 -B "$SR" compile --work "$W" --draft-report "$W/draft.md" --max-chars 700
-python3 -B "$SR" audit --work "$W" --draft-report "$W/draft.md" --max-chars 750
-python3 -B "$SR" status --work "$W" --max-chars 800
+for c in reconcile compile audit status; do python3 -B "$SR" "$c" --work "$W" --max-chars 700; done
+python3 -B "$SR" inspect --work "$W" --report --max-chars 2000
 ```
 
 ## Stage 4: Rollback & Handoff
 
-- Pass `--review-overlay` and `--questions`
-  when edited before `reconcile`.
-- Run `inspect --work "$W" --report --max-chars 2800`
-  in its own turn to verify merged report.
+- Pass `--review-overlay "$W/review_overlay.json"`
+  and `--questions "$W/questions.json"`
+  to `reconcile` when edited;
+  `compile`/`audit` auto-merge `$W/draft.md`.
 - Confirm `status=complete`
   and `6/6` gates passed.
 - Spot-check 1 hit round-trip:

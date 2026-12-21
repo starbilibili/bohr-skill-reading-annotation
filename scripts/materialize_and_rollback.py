@@ -96,11 +96,16 @@ def emit(out, rel, value, run_id, expected=None):
     path = safe(out, rel)
     data = None if expected else (value if isinstance(value, str) else dump(value)).encode("utf-8")
     sha = expected or digest(data)
+    refreshing = False
     if path.exists():
         if path.is_file() and hashfile(path) == sha:
             record(out, run_id=run_id, action="reuse", path=rel, sha256=sha)
             return
-        raise FileExistsError("changed or foreign artifact: " + rel)
+        old = active(out).get(rel)
+        if expected is None and path.is_file() and old and old.get("source") == "generated" and hashfile(path) == old.get("sha256"):
+            refreshing = True
+        else:
+            raise FileExistsError("changed or foreign artifact: " + rel)
     for parent in reversed(path.relative_to(out).parents):
         d = out / parent
         if not d.exists():
@@ -122,7 +127,11 @@ def emit(out, rel, value, run_id, expected=None):
                 os.chmod(temp, stat.S_IMODE(value.stat().st_mode))
         if hashfile(temp) != sha:
             raise ValueError("source changed after scan")
-        method = publish(temp, path)
+        if refreshing:
+            os.replace(temp, path)
+            method = "refresh"
+        else:
+            method = publish(temp, path)
         record(out, run_id=run_id, action="create", path=rel, sha256=sha, method=method,
                source=str(value) if expected else "generated", mode=oct(path.stat().st_mode & 0o777))
     finally:
