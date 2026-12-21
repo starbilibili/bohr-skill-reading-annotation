@@ -35,14 +35,14 @@ for d in "${S:-}" "${SKILL_DIR:-}" "$(pwd)" "$(pwd)/skill" /skills/weekly-skill 
   [ -n "$d" ] && [ -f "$d/SKILL.md" ] && [ -d "$d/scripts" ] && S="$d" && break
 done
 [ -n "${S:-}" ] || { echo "SKILL_DIR not found" >&2; exit 2; }
-[ -z "${I:-}" ] && [ ! -d /input ] && [ -d "$(pwd)/input" ] && I="$(pwd)/input" W="${W:-$(pwd)/work}" O="${OUTPUT_DIR:-$(pwd)/output}"
-I="${I:-${INPUT_DIR:-/input}}" W="${W:-${WORK_DIR:-/app/work}}" O="${OUTPUT_DIR:-/app/output}"
+[ -z "${I:-}" ] && [ -d "$(pwd)/input" ] && I="$(pwd)/input" W="${W:-$(pwd)/work}" OUTPUT_DIR="${OUTPUT_DIR:-$(pwd)/output}"
+OUTPUT_DIR="${OUTPUT_DIR:-${O:-}}"; I="${I:-${INPUT_DIR:-/input}}" W="${W:-${WORK_DIR:-/app/work}}" O="${OUTPUT_DIR:-/app/output}"
 export S I W O; mkdir -p "$W" "$O"
 for c in bootstrap inventory; do
   python3 -B "$S/scripts/skill_runner.py" "$c" --work "$W" --input "$I" --output "$O" --max-chars 500
 done
 python3 -B "$S/scripts/skill_runner.py" plan --work "$W" --emit-skeleton --max-chars 500
-python3 -B "$S/scripts/skill_runner.py" inspect --work "$W" --case --task --max-chars 1200
+python3 -B "$S/scripts/skill_runner.py" inspect --work "$W" --case --task --max-chars 1400
 ```
 
 Turn 2 — prepend Turn-1 probe header,
