@@ -645,6 +645,49 @@ def cmd_execute(ctx: dict[str, Any], args: argparse.Namespace) -> int:
                 fix_hint="Run " + entry_cmd("inventory") + ".")
         return _fail(ctx, "execute", acc, entry_cmd("inventory"), cap)
 
+    no_copy = bool(getattr(args, "no_copy", False))
+    rehearsal_only = bool(getattr(args, "recovery_dir", None) or getattr(args, "dry_run_rollback", False))
+    prior_state = ctx["manager"].load() if hasattr(ctx["manager"], "load") else _load_json_safe(ctx["work"] / "state.json", {})
+    prior_vault = _load_json_safe(ctx["work"] / "vault.json")
+    prior_queries = _load_json_safe(ctx["work"] / "queries.json")
+    if (
+        rehearsal_only
+        and isinstance(prior_state, dict)
+        and prior_state.get("status") == "complete"
+        and isinstance(prior_vault, dict)
+        and isinstance(prior_queries, dict)
+    ):
+        dry_rb = None
+        if getattr(args, "recovery_dir", None):
+            rdir = Path(args.recovery_dir)
+            try:
+                separate(ctx["input"], ctx["work"], ctx["output"], rdir)
+                mat_mod.materialize(ctx["work"], rdir, no_copy=no_copy, record_manifest=False)
+                dry_rb = mat_mod.rollback(rdir, verify=True, dry_run=bool(getattr(args, "dry_run_rollback", False)))
+            except Exception as exc:
+                acc.add("RECOVERY_DIR_INVALID", f"Recovery rehearsal blocked: {exc}", path=str(rdir),
+                        fix_hint="Provide an isolated recovery directory never overlapping $I, $W, or $O.")
+        else:
+            dry_rb = mat_mod.rollback(ctx["output"], verify=True, dry_run=True)
+        if acc.has_errors:
+            return _fail(ctx, "execute", acc, entry_cmd("execute"), cap)
+        _trace(ctx["output"], "execute", "rehearsal_ok", 0)
+        graph = prior_vault.get("knowledge_graph") or {}
+        _print_bounded({
+            "step": "execute",
+            "rehearsal_only": True,
+            "status": "complete",
+            "annotations": len(prior_vault.get("annotations", [])),
+            "note_cards": len(prior_vault.get("note_cards", [])),
+            "aliases": len(graph.get("aliases", {})),
+            "versions": len(graph.get("versions", [])),
+            "edges": len(graph.get("edges", [])),
+            "queries": len(prior_queries.get("answers", [])),
+            "dry_run_rollback": dry_rb,
+            "next_cmd": "",
+        }, cap)
+        return 0
+
     overlay_path = ctx["work"] / "overlay_locked.json" if (ctx["work"] / "overlay_locked.json").is_file() else None
     try:
         vault = bkg.build(ctx["work"], overlay=overlay_path)
@@ -660,7 +703,6 @@ def cmd_execute(ctx: dict[str, Any], args: argparse.Namespace) -> int:
                 fix_hint="Remove TODO/TBD/PLACEHOLDER/待填 from overlay.")
         return _fail(ctx, "execute", acc, entry_cmd("plan", "--emit-skeleton"), cap)
 
-    no_copy = bool(getattr(args, "no_copy", False))
     try:
         mat = mat_mod.materialize(ctx["work"], ctx["output"], no_copy=no_copy)
     except Exception as exc:
